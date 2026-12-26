@@ -7,7 +7,14 @@
 //                                                  raw.githubusercontent.com/Ping-2o/ios-offsets-db/<branch>/profiles/lara/<machine>-<build>.json
 //   /v1/profile/{machine}/{build}.json.sha256   -> detached sha256 checksum (sha256sum -c format)
 //   /healthz                                    -> liveness (no upstream dependency)
+//   /stats                                      -> human-readable fetch statistics page (HTML)
+//   /stats.json                                 -> fetch statistics (JSON)
 //   /                                           -> service descriptor
+//
+// Statistics: every GET/HEAD request to a profile endpoint that resolves (200 or 304,
+// including .sha256 and conditional revalidations) is counted in the D1 binding STATS_DB;
+// /v1/index.json requests are counted separately. /stats, /stats.json, /healthz, / and
+// errors are never counted. Stats writes are best-effort and never fail an API request.
 // Machine/build are matched case-insensitively; the machine segment may be URL-encoded
 // (e.g. iPhone17%2C5). Every non-GET/HEAD/OPTIONS request is rejected with 405: no writes.
 //
@@ -30,6 +37,24 @@ const PROFILE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=86400
 const INDEX_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=600";
 const DESCRIPTOR_CACHE_CONTROL = "public, max-age=300";
 const ERROR_CACHE_CONTROL = "no-store";
+const STATS_CACHE_CONTROL = "no-store";
+const STATS_WRITE_TIMEOUT_MS = 2000;
+
+const STATS_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS profile_fetches (
+    machine TEXT NOT NULL,
+    build TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    last_fetch_at TEXT NOT NULL,
+    PRIMARY KEY (machine, build, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS service_counters (
+    name TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL DEFAULT 0,
+    last_fetch_at TEXT
+  )`,
+];
 
 const MACHINE_RE = /^[A-Za-z][A-Za-z0-9]*(?:,[0-9]+)?$/;
 const BUILD_RE = /^[0-9][0-9A-Za-z]{1,15}$/;
@@ -353,6 +378,8 @@ function descriptor() {
       profile: "/v1/profile/{machine}/{build}.json",
       profile_sha256: "/v1/profile/{machine}/{build}.json.sha256",
       health: "/healthz",
+      stats: "/stats",
+      stats_json: "/stats.json",
     },
     example: "/v1/profile/iPhone17,5/24A435.json",
     integrity: {
@@ -361,6 +388,541 @@ function descriptor() {
       index_field: "builds[].sha256",
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Fetch statistics (D1 binding STATS_DB)
+// ---------------------------------------------------------------------------
+
+let schemaPromise = null;
+
+function ensureStatsSchema(db) {
+  if (!schemaPromise) {
+    schemaPromise = db
+      .batch(STATS_SCHEMA.map((sql) => db.prepare(sql)))
+      .catch((err) => {
+        schemaPromise = null;
+        throw err;
+      });
+  }
+  return schemaPromise;
+}
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+// Best-effort: stats persistence must never fail or delay an API response for long.
+async function safeStatsWrite(env, work) {
+  const db = env && env.STATS_DB;
+  if (!db) return;
+  try {
+    await withTimeout(
+      (async () => {
+        await ensureStatsSchema(db);
+        await work(db);
+      })(),
+      STATS_WRITE_TIMEOUT_MS
+    );
+  } catch (err) {
+    console.error(`stats: write failed: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
+async function recordProfileFetch(env, machine, build, kind) {
+  const now = new Date().toISOString();
+  const counter = kind === "sha256" ? "profile_sha256" : "profile";
+  await safeStatsWrite(env, (db) =>
+    db.batch([
+      db
+        .prepare(
+          `INSERT INTO profile_fetches (machine, build, kind, requests, last_fetch_at)
+           VALUES (?, ?, ?, 1, ?)
+           ON CONFLICT(machine, build, kind) DO UPDATE SET
+             requests = requests + 1,
+             last_fetch_at = excluded.last_fetch_at`
+        )
+        .bind(machine, build, kind, now),
+      db
+        .prepare(
+          `INSERT INTO service_counters (name, requests, last_fetch_at)
+           VALUES (?, 1, ?)
+           ON CONFLICT(name) DO UPDATE SET
+             requests = requests + 1,
+             last_fetch_at = excluded.last_fetch_at`
+        )
+        .bind(counter, now),
+    ])
+  );
+}
+
+async function recordIndexFetch(env) {
+  const now = new Date().toISOString();
+  await safeStatsWrite(env, (db) =>
+    db
+      .prepare(
+        `INSERT INTO service_counters (name, requests, last_fetch_at)
+         VALUES ('index', 1, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           requests = requests + 1,
+           last_fetch_at = excluded.last_fetch_at`
+      )
+      .bind(now)
+      .run()
+  );
+}
+
+function maxIso(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  return a >= b ? a : b;
+}
+
+async function loadStats(env) {
+  const db = env && env.STATS_DB;
+  if (!db) {
+    throw new ApiError(503, "stats_unavailable", "Statistics storage (STATS_DB) is not configured");
+  }
+  try {
+    await ensureStatsSchema(db);
+    const [profilesResult, countersResult] = await db.batch([
+      db.prepare(
+        `SELECT machine, build, kind, requests, last_fetch_at
+         FROM profile_fetches
+         ORDER BY machine ASC, build ASC, kind ASC`
+      ),
+      db.prepare(`SELECT name, requests, last_fetch_at FROM service_counters`),
+    ]);
+    const rows = Array.isArray(profilesResult && profilesResult.results) ? profilesResult.results : [];
+    const counters = Array.isArray(countersResult && countersResult.results) ? countersResult.results : [];
+
+    const counterMap = new Map();
+    for (const c of counters) {
+      counterMap.set(String(c.name), {
+        requests: Number(c.requests) || 0,
+        last_fetch_at: c.last_fetch_at || null,
+      });
+    }
+
+    const devices = new Map();
+    const builds = new Map();
+    const profiles = new Map();
+    const totals = { profile_requests: 0, sha256_requests: 0, index_requests: 0, total_requests: 0 };
+    let lastFetchAt = null;
+
+    const bump = (map, key, kind, count, ts) => {
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          profile_requests: 0,
+          sha256_requests: 0,
+          total_requests: 0,
+          last_fetch_at: null,
+        };
+        map.set(key, entry);
+      }
+      if (kind === "sha256") entry.sha256_requests += count;
+      else entry.profile_requests += count;
+      entry.total_requests += count;
+      entry.last_fetch_at = maxIso(entry.last_fetch_at, ts);
+    };
+
+    for (const row of rows) {
+      const machine = String(row.machine);
+      const build = String(row.build);
+      const kind = row.kind === "sha256" ? "sha256" : "profile";
+      const count = Number(row.requests) || 0;
+      const ts = row.last_fetch_at || null;
+      if (count <= 0) continue;
+      if (kind === "sha256") totals.sha256_requests += count;
+      else totals.profile_requests += count;
+      lastFetchAt = maxIso(lastFetchAt, ts);
+      bump(devices, machine, kind, count, ts);
+      bump(builds, build, kind, count, ts);
+      bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
+    }
+
+    const indexCounter = counterMap.get("index");
+    totals.index_requests = indexCounter ? indexCounter.requests : 0;
+    if (indexCounter) lastFetchAt = maxIso(lastFetchAt, indexCounter.last_fetch_at);
+    totals.total_requests =
+      totals.profile_requests + totals.sha256_requests + totals.index_requests;
+
+    const sortEntries = (entries) =>
+      entries.sort(
+        (a, b) =>
+          b.total_requests - a.total_requests ||
+          String(a.name || a.machine || "").localeCompare(String(b.name || b.machine || "")) ||
+          String(a.build || "").localeCompare(String(b.build || ""))
+      );
+
+    const deviceList = [...devices.entries()].map(([machine, v]) => ({ machine, ...v }));
+    sortEntries(deviceList);
+
+    const buildList = [...builds.entries()].map(([build, v]) => ({ build, ...v }));
+    buildList.sort(
+      (a, b) => b.total_requests - a.total_requests || a.build.localeCompare(b.build)
+    );
+
+    const profileList = [...profiles.entries()].map(([key, v]) => {
+      const [machine, build] = key.split("\u0000");
+      return { machine, build, ...v };
+    });
+    profileList.sort(
+      (a, b) =>
+        b.total_requests - a.total_requests ||
+        a.machine.localeCompare(b.machine) ||
+        a.build.localeCompare(b.build)
+    );
+
+    return {
+      schema: 1,
+      service: SERVICE,
+      generated_at: new Date().toISOString(),
+      counting: {
+        profile_requests:
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json that resolved with 200 or 304 (conditional revalidations included; 400/404 excluded)",
+        sha256_requests:
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304",
+        index_requests: "GET/HEAD requests to /v1/index.json that resolved with 200 or 304",
+        excluded: "/stats, /stats.json, /healthz, /, errors, OPTIONS and rejected methods",
+        note: "Worker-observed requests only; browser/CDN cache hits that never reach the worker are not counted. Internal profile loads by /v1/index.json are not counted as profile fetches.",
+      },
+      totals,
+      last_fetch_at: lastFetchAt,
+      devices: deviceList,
+      builds: buildList,
+      profiles: profileList,
+    };
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(
+      503,
+      "stats_unavailable",
+      `Statistics query failed: ${err && err.message ? err.message : String(err)}`
+    );
+  }
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtCount(n) {
+  return Number(n || 0).toLocaleString("en-US");
+}
+
+function fmtTime(iso) {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(
+    d.getUTCHours()
+  )}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} UTC`;
+}
+
+function renderStatsHtml(stats) {
+  const t = stats.totals;
+  const row = (cells, numericFrom = 1) =>
+    `<tr>${cells
+      .map(
+        (c, i) =>
+          `<td${i >= numericFrom ? ' class="num"' : ""}>${c}</td>`
+      )
+      .join("")}</tr>`;
+
+  const deviceRows = stats.devices.length
+    ? stats.devices
+        .map((d) =>
+          row([
+            escapeHtml(d.machine),
+            fmtCount(d.profile_requests),
+            fmtCount(d.sha256_requests),
+            fmtCount(d.total_requests),
+            fmtTime(d.last_fetch_at),
+          ])
+        )
+        .join("\n")
+    : `<tr><td colspan="5" class="empty">No fetches recorded yet.</td></tr>`;
+
+  const buildRows = stats.builds.length
+    ? stats.builds
+        .map((b) =>
+          row([
+            escapeHtml(b.build),
+            fmtCount(b.profile_requests),
+            fmtCount(b.sha256_requests),
+            fmtCount(b.total_requests),
+            fmtTime(b.last_fetch_at),
+          ])
+        )
+        .join("\n")
+    : `<tr><td colspan="5" class="empty">No fetches recorded yet.</td></tr>`;
+
+  const profileRows = stats.profiles.length
+    ? stats.profiles
+        .map((p) =>
+          row([
+            escapeHtml(p.machine),
+            escapeHtml(p.build),
+            fmtCount(p.profile_requests),
+            fmtCount(p.sha256_requests),
+            fmtCount(p.total_requests),
+            fmtTime(p.last_fetch_at),
+          ])
+        )
+        .join("\n")
+    : `<tr><td colspan="6" class="empty">No fetches recorded yet.</td></tr>`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>lara-f2 · fetch stats</title>
+  <style>
+    @font-face {
+      font-family: 'Monocraft';
+      src: url('https://cdn.jsdelivr.net/gh/IdreesInc/Monocraft@main/dist/Monocraft-ttf/Monocraft.ttf') format('truetype');
+      font-weight: normal;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root { color-scheme: dark; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: #0b0d10;
+      color: #e8eaed;
+      font-family: 'Monocraft', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 15px;
+      line-height: 1.5;
+      letter-spacing: 0.02em;
+    }
+
+    main {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 36px 20px 48px;
+    }
+
+    h1 {
+      font-weight: normal;
+      font-size: clamp(1.6rem, 4vw, 2.3rem);
+      margin: 0 0 6px;
+      letter-spacing: 0.02em;
+    }
+
+    h2 {
+      font-weight: normal;
+      font-size: 1.05rem;
+      margin: 32px 0 10px;
+      letter-spacing: 0.02em;
+    }
+
+    .sub, .note {
+      color: #9aa3ad;
+      font-size: 0.85rem;
+    }
+
+    .sub { margin: 0 0 22px; }
+    .sub a, .note a { color: #7cc4ff; text-decoration: none; }
+    .sub a:hover, .note a:hover { text-decoration: underline; }
+
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+    }
+
+    .card {
+      background: #11151a;
+      border: 1px solid #262b33;
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+
+    .card .label {
+      color: #9aa3ad;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    .card .value {
+      font-size: 1.75rem;
+      margin-top: 4px;
+      letter-spacing: 0.02em;
+    }
+
+    .last {
+      margin: 14px 0 0;
+      color: #9aa3ad;
+      font-size: 0.85rem;
+    }
+
+    .last strong { color: #e8eaed; font-weight: normal; }
+
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid #262b33;
+      border-radius: 10px;
+      background: #11151a;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+    }
+
+    th, td {
+      padding: 9px 12px;
+      text-align: left;
+      border-bottom: 1px solid #1c2128;
+      white-space: nowrap;
+    }
+
+    th {
+      color: #9aa3ad;
+      font-weight: normal;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    .num { text-align: right; }
+
+    .empty { color: #9aa3ad; text-align: center; padding: 18px; }
+
+    .note {
+      margin-top: 30px;
+      padding-top: 16px;
+      border-top: 1px solid #1c2128;
+      line-height: 1.7;
+    }
+
+    footer {
+      margin-top: 22px;
+      color: #6b737d;
+      font-size: 0.78rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>lara-f2 fetch stats</h1>
+    <p class="sub">
+      Read-only lara profile edge · generated ${escapeHtml(stats.generated_at)} ·
+      <a href="/stats.json">/stats.json</a> · <a href="/stats">refresh</a>
+    </p>
+
+    <div class="cards">
+      <div class="card">
+        <div class="label">Total requests</div>
+        <div class="value">${fmtCount(t.total_requests)}</div>
+      </div>
+      <div class="card">
+        <div class="label">Profile fetches</div>
+        <div class="value">${fmtCount(t.profile_requests)}</div>
+      </div>
+      <div class="card">
+        <div class="label">.sha256 fetches</div>
+        <div class="value">${fmtCount(t.sha256_requests)}</div>
+      </div>
+      <div class="card">
+        <div class="label">Index fetches</div>
+        <div class="value">${fmtCount(t.index_requests)}</div>
+      </div>
+    </div>
+
+    <p class="last">Last fetch: <strong>${escapeHtml(fmtTime(stats.last_fetch_at))}</strong></p>
+
+    <h2>Per device</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Device</th><th class="num">Profile</th><th class="num">.sha256</th><th class="num">Total</th><th>Last fetch</th></tr>
+        </thead>
+        <tbody>
+${deviceRows}
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Per build</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Build</th><th class="num">Profile</th><th class="num">.sha256</th><th class="num">Total</th><th>Last fetch</th></tr>
+        </thead>
+        <tbody>
+${buildRows}
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Per device &amp; build</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Device</th><th>Build</th><th class="num">Profile</th><th class="num">.sha256</th><th class="num">Total</th><th>Last fetch</th></tr>
+        </thead>
+        <tbody>
+${profileRows}
+        </tbody>
+      </table>
+    </div>
+
+    <p class="note">
+      Counts every GET/HEAD request reaching the worker for a profile endpoint that resolves
+      (200 or 304, including conditional revalidations and HEAD; 400/404 excluded). Requests to
+      <code>.json.sha256</code> and <code>/v1/index.json</code> are tracked separately.
+      <code>/stats</code>, <code>/stats.json</code>, <code>/healthz</code>, <code>/</code>, errors and
+      rejected methods are not counted. Requests served from a browser or CDN cache without
+      reaching the worker are not visible here.
+    </p>
+
+    <footer>lara-f2 · source: Ping-2o/ios-offsets-db</footer>
+  </main>
+</body>
+</html>
+`;
+}
+
+function statsJsonResponse(stats, method) {
+  const body = JSON.stringify(stats, null, 2) + "\n";
+  const headers = baseHeaders();
+  headers["content-type"] = "application/json; charset=utf-8";
+  headers["cache-control"] = STATS_CACHE_CONTROL;
+  headers["content-length"] = String(new TextEncoder().encode(body).byteLength);
+  return new Response(method === "HEAD" ? null : body, { status: 200, headers });
+}
+
+function statsHtmlResponse(stats, method) {
+  const body = renderStatsHtml(stats);
+  const headers = baseHeaders();
+  headers["content-type"] = "text/html; charset=utf-8";
+  headers["cache-control"] = STATS_CACHE_CONTROL;
+  headers["content-length"] = String(new TextEncoder().encode(body).byteLength);
+  return new Response(method === "HEAD" ? null : body, { status: 200, headers });
 }
 
 async function route(request, env, url) {
@@ -388,6 +950,12 @@ async function route(request, env, url) {
     );
   }
 
+  // Statistics: never counted themselves.
+  if (segs.length === 1 && (segs[0] === "stats" || segs[0] === "stats.json")) {
+    const stats = await loadStats(env);
+    return segs[0] === "stats" ? statsHtmlResponse(stats, method) : statsJsonResponse(stats, method);
+  }
+
   if (segs[0] !== "v1") {
     throw new ApiError(404, "not_found", `Unknown path ${url.pathname}`);
   }
@@ -395,7 +963,7 @@ async function route(request, env, url) {
   // /v1/index.json
   if (segs.length === 2 && segs[1] === "index.json") {
     const idx = await loadIndex(env);
-    return conditionalOrBody(request, {
+    const res = conditionalOrBody(request, {
       bytes: idx.bytes,
       sha256: idx.sha256,
       size: idx.size,
@@ -406,6 +974,10 @@ async function route(request, env, url) {
         "x-lara-stale": idx.stale ? "1" : undefined,
       },
     });
+    if (res.status === 200 || res.status === 304) {
+      await recordIndexFetch(env);
+    }
+    return res;
   }
 
   // /v1/profile/{machine}/{build}.json[.sha256]
@@ -431,11 +1003,13 @@ async function route(request, env, url) {
       "x-profile-build": p.build,
       "x-lara-stale": p.stale ? "1" : undefined,
     };
+    const kind = m[2] ? "sha256" : "profile";
+    let res;
     if (m[2]) {
       const id = `${machine.toLowerCase()}-${build.toLowerCase()}`;
       const line = `${p.sha256}  ${id}.json\n`;
       const bytes = new TextEncoder().encode(line);
-      return conditionalOrBody(request, {
+      res = conditionalOrBody(request, {
         bytes,
         sha256: await sha256Hex(bytes),
         size: bytes.byteLength,
@@ -443,15 +1017,22 @@ async function route(request, env, url) {
         contentType: "text/plain; charset=utf-8",
         extraHeaders: extra,
       });
+    } else {
+      res = conditionalOrBody(request, {
+        bytes: p.bytes,
+        sha256: p.sha256,
+        size: p.size,
+        cacheControl: PROFILE_CACHE_CONTROL,
+        contentType: "application/json; charset=utf-8",
+        extraHeaders: extra,
+      });
     }
-    return conditionalOrBody(request, {
-      bytes: p.bytes,
-      sha256: p.sha256,
-      size: p.size,
-      cacheControl: PROFILE_CACHE_CONTROL,
-      contentType: "application/json; charset=utf-8",
-      extraHeaders: extra,
-    });
+    // Count every successful profile/checksum request reaching the worker (200 or 304,
+    // GET or HEAD) under the canonical machine/build casing.
+    if (res.status === 200 || res.status === 304) {
+      await recordProfileFetch(env, p.machine, p.build, kind);
+    }
+    return res;
   }
 
   throw new ApiError(404, "not_found", `Unknown path ${url.pathname}`);

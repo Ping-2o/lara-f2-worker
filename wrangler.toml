@@ -5,3 +5,9 @@ pages_build_output_dir = "public"
 # Upstream branch of Ping-2o/ios-offsets-db served by the worker.
 [vars]
 OFFSETS_BRANCH = "main"
+
+# Persistent fetch counters for /stats and /stats.json (D1).
+[[d1_databases]]
+binding = "STATS_DB"
+database_name = "lara-f2-stats"
+database_id = "9f889c66-110c-41e0-b2e6-1beec3c9ba77"
