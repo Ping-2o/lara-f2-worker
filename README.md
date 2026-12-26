@@ -56,9 +56,14 @@ Prereq: `npx wrangler whoami` must show a logged-in account with Pages write
 ```bash
 cd worker
 npx wrangler whoami                                  # check auth
-npx wrangler pages project create lara-f2 --production-branch main   # first time only
+npx wrangler pages project create lara-f2 --production-branch main --force   # first time only
 npx wrangler pages deploy public --project-name lara-f2 --branch main --commit-dirty=true
 ```
+
+`--force` is needed only for the initial `pages project create`: wrangler ≥4.177
+delegates project creation to the Workers-based Pages and fails without a static
+asset directory; `--force` creates a classic Pages project directly. The project
+`lara-f2` now exists, so later `pages deploy` calls need no `--force`.
 
 `npx wrangler pages deploy` with no arguments also works (uses
 `pages_build_output_dir = "public"` from `wrangler.toml`).
