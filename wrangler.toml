@@ -1,0 +1,7 @@
+name = "lara-f2"
+compatibility_date = "2026-12-26"
+pages_build_output_dir = "public"
+
+# Upstream branch of Ping-2o/ios-offsets-db served by the worker.
+[vars]
+OFFSETS_BRANCH = "main"
