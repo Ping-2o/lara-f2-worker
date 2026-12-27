@@ -3,12 +3,13 @@ name: Sync static profiles
 # Rebuilds the static lara profile site from Ping-2o/ios-offsets-db profiles/
 # and deploys it to the static Pages project lara-f2-profiles (no _worker.js).
 #
-# Required repo secrets for deploy: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
-# (token needs Cloudflare Pages: Edit). If they are absent the build still runs
-# and deploy is skipped with a warning.
+# Required repo secrets: CLOUDFLARE_API_TOKEN (Cloudflare Pages: Edit + Account
+# read) and CLOUDFLARE_ACCOUNT_ID. Missing secrets FAIL the workflow loudly.
+# Deploys are skipped only when the built tree hash matches the live
+# /sync-manifest.json (no changes); verification still runs.
 #
-# Optional: trigger immediately after ios-offsets-db publishes profiles via
-# repository_dispatch { event_type: "profiles-updated" }.
+# Triggers: hourly schedule, workflow_dispatch, repository_dispatch
+# (event_type "profiles-updated", e.g. from ios-offsets-db if a PAT is added).
 
 on:
   workflow_dispatch:
@@ -34,24 +35,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Build static site from ios-offsets-db profiles
-        run: python3 scripts/sync_static.py --out dist-static
-
-      - name: Check Cloudflare credentials
-        id: cf
+      - name: Require Cloudflare credentials
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; built dist-static but skipped deploy"
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN and/or CLOUDFLARE_ACCOUNT_ID repo secrets; cannot deploy static profiles to lara-f2-profiles."
+            exit 1
           fi
+          echo "Cloudflare credentials present."
+
+      - name: Build static site from ios-offsets-db profiles
+        run: python3 scripts/sync_static.py --out dist-static
+
+      - name: Check whether static host needs a deploy
+        id: diff
+        run: |
+          python3 scripts/check_deploy_needed.py \
+            --manifest dist-static/sync-manifest.json \
+            --remote-url https://lara-f2-profiles.pages.dev/sync-manifest.json
 
       - name: Deploy static site to Pages (lara-f2-profiles)
-        if: steps.cf.outputs.ready == 'true'
+        if: steps.diff.outputs.changed == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -59,3 +65,27 @@ jobs:
           cp -R dist-static "$RUNNER_TEMP/dist-static"
           cd "$RUNNER_TEMP/dist-static"
           npx --yes wrangler@4.177.0 pages deploy . --project-name lara-f2-profiles --branch main --commit-dirty=true
+          sleep 5
+
+      - name: Verify live static host (counts, hashes, Ed25519 signatures)
+        run: |
+          python3 scripts/verify_sync.py \
+            --static-base https://lara-f2-profiles.pages.dev \
+            --min-builds 1507
+          bash scripts/verify_static.sh https://lara-f2-profiles.pages.dev
+
+      - name: Summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CHANGED: ${{ steps.diff.outputs.changed }}
+          REASON: ${{ steps.diff.outputs.reason }}
+        run: |
+          {
+            echo "## Static profile sync"
+            echo ""
+            echo "- job status: **$JOB_STATUS**"
+            echo "- deploy needed: **${CHANGED:-unknown}** (${REASON:-n/a})"
+            echo "- static host: https://lara-f2-profiles.pages.dev/v1"
+            echo "- workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } >> "$GITHUB_STEP_SUMMARY"

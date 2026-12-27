@@ -29,12 +29,12 @@ const PUBLIC_ORIGIN = "https://lara-f2.pages.dev";
 
 const PROFILE_FRESH_MS = 5 * 60 * 1000; // serve from isolate memory without upstream hit
 const PROFILE_STALE_MS = 24 * 60 * 60 * 1000; // serve stale on upstream failure
-const INDEX_FRESH_MS = 60 * 1000;
+const INDEX_FRESH_MS = 30 * 1000;
 const INDEX_STALE_MS = 60 * 60 * 1000;
 const UPSTREAM_TIMEOUT_MS = 8000;
 
 const PROFILE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=86400";
-const INDEX_CACHE_CONTROL = "public, max-age=60, stale-while-revalidate=600";
+const INDEX_CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=30";
 const DESCRIPTOR_CACHE_CONTROL = "public, max-age=300";
 const ERROR_CACHE_CONTROL = "no-store";
 const STATS_CACHE_CONTROL = "no-store";

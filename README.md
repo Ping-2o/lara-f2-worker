@@ -43,7 +43,11 @@ verifies every profile envelope, and builds `dist-static/`:
   upstream signed envelopes, canonical casing (matching the index `path`).
 - `_headers` — CORS `*`, `Content-Type: application/json; charset=utf-8` for
   profiles, `text/plain; charset=utf-8` for `.sha256`, cache-control
-  (`index` 60 s, profiles 300 s + `stale-while-revalidate=86400`).
+  (`index` 30 s short TTL, profiles 3600 s + `stale-while-revalidate=86400`,
+  404 `no-store`, `sync-manifest.json` `no-store`).
+- `sync-manifest.json` — deterministic tree hash (`tree_hash`) of all files;
+  the sync workflow compares it with the live host and **skips the deploy when
+  nothing changed** (hourly no-op runs still verify, but do not re-upload).
 - Pages static assets supply strong `ETag` + `If-None-Match` → `304`; body bytes
   are the signed upstream envelopes, so Ed25519 verification is unchanged.
 - URL-encoded machine (`iPhone17%2C5`) resolves to the canonical file. Static
@@ -58,10 +62,20 @@ cd dist-static && npx wrangler@4.177.0 pages deploy . --project-name lara-f2-pro
 scripts/verify_static.sh
 ```
 
-GitHub Action `.github/workflows/sync-static.yml` runs hourly, on
-`workflow_dispatch`, and on `repository_dispatch` (`profiles-updated`). Add repo
-secrets `CLOUDFLARE_API_TOKEN` (Pages: Edit) and `CLOUDFLARE_ACCOUNT_ID` to enable
-automatic deploys; without them the Action builds `dist-static` and skips deploy.
+GitHub Action `.github/workflows/sync-static.yml` runs hourly (`23 * * * *`),
+on `workflow_dispatch`, and on `repository_dispatch` (`profiles-updated`).
+Required repo secrets: `CLOUDFLARE_API_TOKEN` (Pages: Edit + Account read) and
+`CLOUDFLARE_ACCOUNT_ID`. Missing secrets **fail the workflow** (red, no silent
+skip). The workflow builds, compares `tree_hash` with
+`https://lara-f2-profiles.pages.dev/sync-manifest.json`, deploys only when
+changed, then runs `scripts/verify_sync.py` (all profiles sha256 + Ed25519
+signature, 1507+ build count, headers/ETag 304/HEAD/encoded comma/.sha256) and
+`scripts/verify_static.sh`; failures fail the run and write a summary to the
+Actions job summary.
+
+New builds in `ios-offsets-db` are picked up on the next hourly run (or force
+immediately with `gh workflow run sync-static.yml -R Ping-2o/lara-f2-worker`, or
+send a `repository_dispatch` `profiles-updated` if a PAT is configured).
 
 **Old clients:** lara builds that still point at `https://lara-f2.pages.dev/v1`
 continue to hit the Worker (each fetch is still one Worker invocation and still

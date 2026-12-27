@@ -41,7 +41,7 @@ check "GET /v1/index.json" "$c" "200"
 cp "$TMP/body" "$TMP/index.json"; cp "$TMP/hdr" "$TMP/index.hdr"
 check "index content-type" "$(hdr content-type | tr 'A-Z' 'a-z')" "application/json; charset=utf-8"
 check "index CORS" "$(hdr access-control-allow-origin)" "*"
-IDX_CC="$(hdr cache-control)"; case "$IDX_CC" in *max-age=*) ok "index cache-control ($IDX_CC)";; *) bad "index cache-control missing: [$IDX_CC]";; esac
+IDX_CC="$(hdr cache-control)"; case "$IDX_CC" in *max-age=30*) ok "index short cache-control ($IDX_CC)";; *) bad "index cache-control should be max-age=30: [$IDX_CC]";; esac
 IDX_ETAG="$(hdr etag)"; case "$IDX_ETAG" in \"*\") ok "index etag ($IDX_ETAG)";; *) bad "index etag missing: [$IDX_ETAG]";; esac
 IDX_COUNTS="$(python3 - "$TMP/index.json" "$MACHINE" "$BUILD" <<'PY'
 import json, sys
@@ -90,5 +90,18 @@ ENC="$(printf '%s' "$MACHINE" | sed 's/,/%2C/g')"
 c="$(code GET "$BASE/v1/profile/$ENC/$BUILD.json")"
 check "URL-encoded machine ($ENC)" "$c" "200"
 check "URL-encoded body sha256" "$(shasum -a 256 "$TMP/body" | awk '{print $1}')" "$BODY_SHA"
+# --- 404 short TTL + sync manifest
+c="$(code GET "$BASE/v1/profile/NoSuch,1/24A435.json")"
+check "unknown profile -> 404" "$c" "404"
+check "404 cache-control no-store" "$(hdr cache-control)" "no-store"
+c="$(code GET "$BASE/sync-manifest.json")"
+check "GET /sync-manifest.json" "$c" "200"
+check "manifest cache-control no-store" "$(hdr cache-control)" "no-store"
+python3 - "$TMP/body" <<'PY' && ok "manifest has tree_hash" || bad "manifest missing tree_hash"
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if isinstance(d.get("tree_hash"), str) and len(d["tree_hash"]) == 64 else 1)
+PY
+
 echo "== PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

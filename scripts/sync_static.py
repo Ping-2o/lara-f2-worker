@@ -18,6 +18,7 @@ profile (no 50-subrequest / CPU-time limits).
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import re
@@ -44,16 +45,19 @@ HEADERS = """\
 
 /v1/index.json
   Content-Type: application/json; charset=utf-8
-  Cache-Control: public, max-age=60, stale-while-revalidate=600
+  Cache-Control: public, max-age=30, stale-while-revalidate=30
 
 /v1/profile/*
-  Cache-Control: public, max-age=300, stale-while-revalidate=86400
+  Cache-Control: public, max-age=3600, stale-while-revalidate=86400
 
 /v1/profile/*.json
   Content-Type: application/json; charset=utf-8
 
 /v1/profile/*.sha256
   Content-Type: text/plain; charset=utf-8
+
+/sync-manifest.json
+  Cache-Control: no-store
 """
 
 
@@ -215,11 +219,39 @@ def main() -> int:
     (out_dir / "_headers").write_text(HEADERS, encoding="utf-8")
     (out_dir / "robots.txt").write_text("User-agent: *\nAllow: /\n", encoding="utf-8")
 
+    # Deterministic tree hash (paths + file sha256) used by the sync workflow to
+    # skip deploys when nothing changed. Excludes sync-manifest.json itself.
+    entries = []
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(out_dir).as_posix()
+        if rel == "sync-manifest.json":
+            continue
+        entries.append((rel, hashlib.sha256(p.read_bytes()).hexdigest()))
+    tree_hash = hashlib.sha256(
+        "".join(f"{rel}\0{sha}\n" for rel, sha in entries).encode("utf-8")
+    ).hexdigest()
+
     total_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
     total_files = sum(1 for p in out_dir.rglob("*") if p.is_file())
+    manifest = {
+        "schema": 1,
+        "service": "lara-f2-profiles",
+        "source": {"repo": args.repo, "branch": args.branch},
+        "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "builds": total_builds,
+        "available": available,
+        "profiles": written,
+        "files": total_files,
+        "tree_hash": tree_hash,
+    }
+    (out_dir / "sync-manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     print(
         f"built {out_dir}: builds={total_builds} available={available} errors={errors} "
-        f"profiles_written={written} files={total_files} bytes={total_bytes}"
+        f"profiles_written={written} files={total_files} bytes={total_bytes} tree_hash={tree_hash}"
     )
     if available == 0:
         print("ERROR: no available profiles built", file=sys.stderr)
