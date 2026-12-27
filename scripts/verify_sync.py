@@ -38,9 +38,12 @@ DEFAULT_STATIC_BASE = "https://lara-f2-profiles.pages.dev"
 
 def fetch(url: str, method: str = "GET", headers: dict | None = None, attempts: int = 4, timeout: int = 30):
     last = None
+    hdrs = {"User-Agent": "lara-f2-sync/1.0"}
+    if headers:
+        hdrs.update(headers)
     for i in range(attempts):
         try:
-            req = urllib.request.Request(url, method=method, headers=headers or {})
+            req = urllib.request.Request(url, method=method, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 body = resp.read() if method != "HEAD" else b""
                 return resp.status, dict(resp.headers.items()), body
@@ -200,39 +203,47 @@ def main() -> int:
             fail(f"sample raw mismatch {e['machine']}/{e['build']} (up={st} static={st2})")
     print(f"sample raw-byte compare: {len(sample)} profiles ok", flush=True)
 
-    sample_e = si_profiles[0]
-    p_url = f"{static_origin}{sample_e['path']}"
-    st, hdr, body = fetch(p_url)
-    hlow = {k.lower(): v for k, v in hdr.items()}
-    if st != 200:
-        fail(f"sample profile HTTP {st}")
-    if "application/json" not in hlow.get("content-type", "").lower():
-        fail(f"profile content-type {hlow.get('content-type')}")
-    if hlow.get("access-control-allow-origin") != "*":
-        fail(f"profile CORS {hlow.get('access-control-allow-origin')}")
-    if "max-age=" not in hlow.get("cache-control", ""):
-        fail(f"profile cache-control {hlow.get('cache-control')}")
-    etag = hlow.get("etag")
-    if not etag:
-        fail("profile ETag missing")
+    if si_profiles:
+        sample_e = si_profiles[0]
+        p_url = f"{static_origin}{sample_e['path']}"
+        st, hdr, body = fetch(p_url)
+        hlow = {k.lower(): v for k, v in hdr.items()}
+        if st != 200:
+            fail(f"sample profile HTTP {st}")
+        if "application/json" not in hlow.get("content-type", "").lower():
+            fail(f"profile content-type {hlow.get('content-type')}")
+        if hlow.get("access-control-allow-origin") != "*":
+            fail(f"profile CORS {hlow.get('access-control-allow-origin')}")
+        if "max-age=" not in hlow.get("cache-control", ""):
+            fail(f"profile cache-control {hlow.get('cache-control')}")
+        etag = hlow.get("etag")
+        if not etag:
+            fail("profile ETag missing")
+        else:
+            st304, _, _ = fetch(p_url, headers={"If-None-Match": etag})
+            if st304 != 304:
+                fail(f"If-None-Match profile -> {st304} (want 304)")
+        st_head, _, _ = fetch(p_url, method="HEAD")
+        if st_head != 200:
+            fail(f"HEAD profile -> {st_head}")
+        enc = p_url.replace(",", "%2C")
+        st_enc, _, body_enc = fetch(enc)
+        if st_enc != 200 or hashlib.sha256(body_enc).hexdigest() != sample_e["sha256"]:
+            fail(f"encoded-comma URL failed ({st_enc})")
+        st_sha, _, sha_body = fetch(p_url + ".sha256")
+        if st_sha != 200 or sha_body.decode().split()[0] != sample_e["sha256"]:
+            fail(f".sha256 endpoint failed ({st_sha})")
     else:
-        st304, _, _ = fetch(p_url, headers={"If-None-Match": etag})
-        if st304 != 304:
-            fail(f"If-None-Match profile -> {st304} (want 304)")
-    st_head, _, _ = fetch(p_url, method="HEAD")
-    if st_head != 200:
-        fail(f"HEAD profile -> {st_head}")
-    enc = p_url.replace(",", "%2C")
-    st_enc, _, body_enc = fetch(enc)
-    if st_enc != 200 or hashlib.sha256(body_enc).hexdigest() != sample_e["sha256"]:
-        fail(f"encoded-comma URL failed ({st_enc})")
-    st_sha, _, sha_body = fetch(p_url + ".sha256")
-    if st_sha != 200 or sha_body.decode().split()[0] != sample_e["sha256"]:
-        fail(f".sha256 endpoint failed ({st_sha})")
-    st_i304, _, _ = fetch(f"{static_origin}/v1/index.json", headers={"If-None-Match": {k.lower(): v for k, v in si_hdr.items()}.get("etag", "")})
+        fail("no profiles in static index; skipping header checks")
+    idx_etag = {k.lower(): v for k, v in si_hdr.items()}.get("etag", "")
+    st_i304, _, _ = fetch(f"{static_origin}/v1/index.json", headers={"If-None-Match": idx_etag})
     if st_i304 != 304:
         fail(f"If-None-Match index -> {st_i304} (want 304)")
-    print("headers/ETag-304/HEAD/encoded-comma/.sha256 checks done", flush=True)
+    st_404, hdr_404, _ = fetch(f"{static_origin}/v1/profile/NoSuch,1/24A435.json")
+    cc_404 = {k.lower(): v for k, v in hdr_404.items()}.get("cache-control", "")
+    if st_404 != 404 or "no-store" not in cc_404:
+        fail(f"404 check failed: status={st_404} cache-control={cc_404}")
+    print("headers/ETag-304/HEAD/encoded-comma/.sha256/404 checks done", flush=True)
 
     ok = not errors
     summary = [

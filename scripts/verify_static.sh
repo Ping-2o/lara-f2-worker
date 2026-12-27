@@ -66,7 +66,7 @@ check "GET /v1/profile/$MACHINE/$BUILD.json" "$c" "200"
 cp "$TMP/body" "$TMP/profile.json"; cp "$TMP/hdr" "$TMP/profile.hdr"
 check "profile content-type" "$(hdr content-type | tr 'A-Z' 'a-z')" "application/json; charset=utf-8"
 check "profile CORS" "$(hdr access-control-allow-origin)" "*"
-PROF_CC="$(hdr cache-control)"; case "$PROF_CC" in *max-age=*) ok "profile cache-control ($PROF_CC)";; *) bad "profile cache-control missing: [$PROF_CC]";; esac
+PROF_CC="$(hdr cache-control)"; case "$PROF_CC" in *max-age=3600*) ok "profile cache-control ($PROF_CC)";; *) bad "profile cache-control should be max-age=3600: [$PROF_CC]";; esac
 PROF_ETAG="$(hdr etag)"; case "$PROF_ETAG" in \"*\") ok "profile etag ($PROF_ETAG)";; *) bad "profile etag missing: [$PROF_ETAG]";; esac
 BODY_SHA="$(shasum -a 256 "$TMP/profile.json" | awk '{print $1}')"
 check "profile sha256 == index sha256" "$BODY_SHA" "$IDX_SHA"

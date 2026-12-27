@@ -41,6 +41,7 @@ HEADERS = """\
   Access-Control-Allow-Headers: If-None-Match, If-Modified-Since, Content-Type
   Access-Control-Expose-Headers: ETag, Cache-Control, Content-Length, Content-Type, X-Content-SHA256, X-Profile-SHA256, X-Profile-Machine, X-Profile-Build
   X-Content-Type-Options: nosniff
+  X-Lara-Static: lara-f2-profiles
   Referrer-Policy: no-referrer
 
 /v1/index.json
