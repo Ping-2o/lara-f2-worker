@@ -16,3 +16,23 @@ CREATE TABLE IF NOT EXISTS service_counters (
   requests INTEGER NOT NULL DEFAULT 0,
   last_fetch_at TEXT
 );
+
+-- Cumulative static-host (lara-f2-profiles.pages.dev) counts from Cloudflare
+-- GraphQL, merged into /stats at read time (worker counts + static counts).
+CREATE TABLE IF NOT EXISTS static_fetches (
+  machine TEXT NOT NULL,
+  build TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  requests INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (machine, build, kind)
+);
+
+CREATE TABLE IF NOT EXISTS static_counters (
+  name TEXT PRIMARY KEY,
+  requests INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS stats_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);

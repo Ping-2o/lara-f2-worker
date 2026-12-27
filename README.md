@@ -111,10 +111,26 @@ Counting policy:
 - `total_requests = profile_requests + sha256_requests + index_requests`.
 - Counts are worker-observed requests (not unique visitors). Requests served from
   a browser or CDN cache without reaching the worker are not visible.
-- Fetches served by the static host `lara-f2-profiles.pages.dev` never reach the
-  Worker and are **not counted** in `/stats` or `/stats.json`; the counters now
-  only track legacy Worker requests (and any direct `/v1/*` calls to
-  `lara-f2.pages.dev`).
+- Static-host fetches (`lara-f2-profiles.pages.dev`) are merged into the same
+  totals/devices/builds shown on `/stats` and `/stats.json` via Cloudflare
+  GraphQL Analytics (`httpRequestsAdaptiveGroups`, account scope, host filter).
+  The refresh is **lazy**: only when `/stats` or `/stats.json` is opened and
+  `now - static_updated_at > 300 s` (no cron/scheduled trigger). A D1 lease row
+  (`stats_meta.static_refresh_lock`) with an atomic conditional upsert ensures
+  one request refreshes while concurrent requests serve the current snapshot.
+  The GraphQL query counts GET/HEAD profile/index/`.sha256` responses resolving
+  `200`/`304`, and excludes deployment uploads/504s plus synthetic
+  `lara-f2-sync/1.0`, `lara-f2-worker/1.0 (+https://lara-f2.pages.dev)` and empty
+  user agents. The cumulative snapshot is stored in `static_fetches` /
+  `static_counters` with `MAX(old, new)` per key (monotonic, so repeated
+  refreshes never double count) and merged into overall stats at read time:
+  `totals = worker D1 live counters + static GraphQL snapshot`. On GraphQL
+  failure/missing token/timeout the lock is released, `static_last_error` is
+  recorded, and existing D1 stats are served unchanged (HTTP 200).
+- Runtime config: Pages secret `CF_API_TOKEN` (Cloudflare API token with
+  Account → Account Analytics: Read; set with
+  `wrangler pages secret put CF_API_TOKEN --project-name lara-f2`) plus
+  `CF_ACCOUNT_ID`, `STATIC_HOST`, `STATIC_START_DATE` vars in `wrangler.toml`.
 - Stats writes are best-effort with a 2 s timeout and never fail an API request;
   if `STATS_DB` is unbound, the API still works and `/stats*` returns `503`.
 

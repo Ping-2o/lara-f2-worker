@@ -40,6 +40,13 @@ const ERROR_CACHE_CONTROL = "no-store";
 const STATS_CACHE_CONTROL = "no-store";
 const STATS_WRITE_TIMEOUT_MS = 2000;
 
+const STATIC_REFRESH_MS = 300 * 1000;
+const STATIC_LOCK_LEASE_MS = 60 * 1000;
+const STATIC_REFRESH_TIMEOUT_MS = 8000;
+const STATIC_HOST_DEFAULT = "lara-f2-profiles.pages.dev";
+const STATIC_START_DATE_DEFAULT = "2026-12-27";
+const GRAPHQL_URL_DEFAULT = "https://api.cloudflare.com/client/v4/graphql";
+
 const STATS_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS profile_fetches (
     machine TEXT NOT NULL,
@@ -53,6 +60,21 @@ const STATS_SCHEMA = [
     name TEXT PRIMARY KEY,
     requests INTEGER NOT NULL DEFAULT 0,
     last_fetch_at TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS static_fetches (
+    machine TEXT NOT NULL,
+    build TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (machine, build, kind)
+  )`,
+  `CREATE TABLE IF NOT EXISTS static_counters (
+    name TEXT PRIMARY KEY,
+    requests INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE IF NOT EXISTS stats_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
   )`,
 ];
 
@@ -427,6 +449,208 @@ function maxIso(a, b) {
   return a >= b ? a : b;
 }
 
+function staticStatsConfig(env) {
+  const pick = (name, fallback) => {
+    const v = env && typeof env[name] === "string" ? env[name].trim() : "";
+    return v || fallback;
+  };
+  return {
+    host: pick("STATIC_HOST", STATIC_HOST_DEFAULT),
+    start: pick("STATIC_START_DATE", STATIC_START_DATE_DEFAULT),
+    account: pick("CF_ACCOUNT_ID", ""),
+    token: pick("CF_API_TOKEN", ""),
+    url: pick("CF_GRAPHQL_URL", GRAPHQL_URL_DEFAULT),
+  };
+}
+
+// Cumulative client fetch counts from the static host via Cloudflare GraphQL
+// (httpRequestsAdaptiveGroups, account scope). Deployment uploads/504s and
+// synthetic verifier / Worker index-proxy requests are filtered out.
+async function fetchStaticGraphQL(cfg) {
+  if (!/^[A-Za-z0-9._-]+$/.test(cfg.host)) throw new Error("invalid STATIC_HOST");
+  if (!/^[0-9a-f]{32}$/i.test(cfg.account)) throw new Error("invalid CF_ACCOUNT_ID");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cfg.start)) throw new Error("invalid STATIC_START_DATE");
+  const today = new Date().toISOString().slice(0, 10);
+  const query =
+    `query { viewer { accounts(filter: {accountTag: ${JSON.stringify(cfg.account)}}) { ` +
+    `httpRequestsAdaptiveGroups(limit: 10000, filter: {` +
+    `date_geq: ${JSON.stringify(cfg.start)}, date_leq: ${JSON.stringify(today)}, ` +
+    `clientRequestHttpHost: ${JSON.stringify(cfg.host)}, ` +
+    `edgeResponseStatus_in: [200, 304], ` +
+    `userAgent_notin: ["lara-f2-sync/1.0", "lara-f2-worker/1.0 (+https://lara-f2.pages.dev)", ""]` +
+    `}) { count dimensions { clientRequestPath } } } } }`;
+  const res = await fetch(cfg.url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${cfg.token}`,
+      "content-type": "application/json",
+      "user-agent": `${SERVICE}-stats/1.0 (+${PUBLIC_ORIGIN})`,
+    },
+    body: JSON.stringify({ query }),
+    signal: AbortSignal.timeout(STATIC_REFRESH_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
+  let doc;
+  try {
+    doc = await res.json();
+  } catch {
+    throw new Error("GraphQL response is not JSON");
+  }
+  if (Array.isArray(doc.errors) && doc.errors.length) {
+    const m = doc.errors[0] && doc.errors[0].message ? doc.errors[0].message : "unknown";
+    throw new Error(`GraphQL error: ${m}`);
+  }
+  const accounts = doc && doc.data && doc.data.viewer && doc.data.viewer.accounts;
+  const rows =
+    Array.isArray(accounts) && accounts[0] && Array.isArray(accounts[0].httpRequestsAdaptiveGroups)
+      ? accounts[0].httpRequestsAdaptiveGroups
+      : null;
+  if (!rows) throw new Error("GraphQL response missing httpRequestsAdaptiveGroups");
+
+  const pairCounts = new Map();
+  let indexCount = 0;
+  for (const row of rows) {
+    const count = Number(row && row.count) || 0;
+    if (count <= 0) continue;
+    const rawPath = row && row.dimensions && row.dimensions.clientRequestPath;
+    if (typeof rawPath !== "string") continue;
+    let path = rawPath;
+    try {
+      path = rawPath.split("/").map((s) => decodeURIComponent(s)).join("/");
+    } catch {}
+    if (path === "/v1/index.json") {
+      indexCount += count;
+      continue;
+    }
+    const m = /^\/v1\/profile\/([^/]+)\/([^/]+)\.json(\.sha256)?$/.exec(path);
+    if (!m) continue;
+    const machine = m[1];
+    const build = m[2];
+    const kind = m[3] ? "sha256" : "profile";
+    if (!MACHINE_RE.test(machine) || !BUILD_RE.test(build)) continue;
+    const key = `${machine}\u0000${build}\u0000${kind}`;
+    pairCounts.set(key, (pairCounts.get(key) || 0) + count);
+  }
+  return { pairCounts, indexCount, rowCount: rows.length };
+}
+
+// Merge a fresh cumulative GraphQL snapshot into static_fetches/static_counters.
+// Uses MAX(old, new) per key so cumulative snapshots are monotonic and repeated
+// refreshes can never double count (no delta arithmetic needed).
+async function refreshStaticStats(env, db, cfg) {
+  const snapshot = await fetchStaticGraphQL(cfg);
+  const existingRes = await db.prepare(`SELECT machine, build, kind, requests FROM static_fetches`).all();
+  const existing = new Map();
+  for (const r of existingRes.results || []) {
+    existing.set(`${r.machine}\u0000${r.build}\u0000${r.kind}`, Number(r.requests) || 0);
+  }
+  const idxRes = await db.prepare(`SELECT requests FROM static_counters WHERE name = 'index'`).first();
+  const oldIndex = idxRes ? Number(idxRes.requests) || 0 : 0;
+
+  const upserts = [];
+  for (const [key, count] of snapshot.pairCounts.entries()) {
+    const prev = existing.get(key) || 0;
+    const next = Math.max(prev, count);
+    if (next > prev) {
+      const [machine, build, kind] = key.split("\u0000");
+      upserts.push({ machine, build, kind, requests: next });
+    }
+  }
+  const CHUNK = 100;
+  for (let i = 0; i < upserts.length; i += CHUNK) {
+    const chunk = upserts.slice(i, i + CHUNK);
+    await db.batch(
+      chunk.map((u) =>
+        db
+          .prepare(
+            `INSERT INTO static_fetches (machine, build, kind, requests)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(machine, build, kind) DO UPDATE SET
+               requests = MAX(static_fetches.requests, excluded.requests)`
+          )
+          .bind(u.machine, u.build, u.kind, u.requests)
+      )
+    );
+  }
+  const nextIndex = Math.max(oldIndex, snapshot.indexCount);
+  const nowIso = new Date().toISOString();
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO static_counters (name, requests) VALUES ('index', ?)
+         ON CONFLICT(name) DO UPDATE SET requests = MAX(static_counters.requests, excluded.requests)`
+      )
+      .bind(nextIndex),
+    db
+      .prepare(
+        `INSERT INTO stats_meta (key, value) VALUES ('static_updated_at', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .bind(nowIso),
+    db.prepare(`DELETE FROM stats_meta WHERE key = 'static_last_error'`),
+  ]);
+  return { upserts: upserts.length, rows: snapshot.rowCount, indexCount: nextIndex };
+}
+
+// Lazy refresh: only on /stats or /stats.json, only when snapshot is older than
+// 5 minutes; a D1 lease row ensures one request refreshes while others serve the
+// current snapshot immediately. No cron/scheduled trigger. Failures release the
+// lock and leave the snapshot + updated_at untouched.
+async function maybeRefreshStaticStats(env) {
+  const db = env && env.STATS_DB;
+  if (!db) return;
+  const cfg = staticStatsConfig(env);
+  if (!cfg.token || !cfg.account) return; // graceful fallback: serve existing D1 stats
+  try {
+    await ensureStatsSchema(db);
+    const metaRes = await db
+      .prepare(`SELECT key, value FROM stats_meta WHERE key IN ('static_updated_at', 'static_refresh_lock')`)
+      .all();
+    const meta = new Map();
+    for (const r of metaRes.results || []) meta.set(String(r.key), String(r.value));
+    const now = Date.now();
+    const updatedMs = Date.parse(meta.get("static_updated_at") || "");
+    if (Number.isFinite(updatedMs) && now - updatedMs < STATIC_REFRESH_MS) return;
+
+    const leaseUntil = String(now + STATIC_LOCK_LEASE_MS);
+    const acq = await db
+      .prepare(
+        `INSERT INTO stats_meta (key, value) VALUES ('static_refresh_lock', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE CAST(stats_meta.value AS INTEGER) <= ?`
+      )
+      .bind(leaseUntil, now)
+      .run();
+    const changes = Number((acq && acq.meta && acq.meta.changes) || (acq && acq.changes) || 0);
+    if (changes <= 0) return; // another request holds the refresh lease
+
+    try {
+      await refreshStaticStats(env, db, cfg);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      console.error(`stats: static refresh failed: ${msg}`);
+      try {
+        await db
+          .prepare(
+            `INSERT INTO stats_meta (key, value) VALUES ('static_last_error', ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+          )
+          .bind(msg.slice(0, 300))
+          .run();
+      } catch {}
+    } finally {
+      try {
+        await db
+          .prepare(`UPDATE stats_meta SET value = '0' WHERE key = 'static_refresh_lock' AND value = ?`)
+          .bind(leaseUntil)
+          .run();
+      } catch {}
+    }
+  } catch (err) {
+    console.error(`stats: static refresh setup failed: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
 async function loadStats(env) {
   const db = env && env.STATS_DB;
   if (!db) {
@@ -434,16 +658,35 @@ async function loadStats(env) {
   }
   try {
     await ensureStatsSchema(db);
-    const [profilesResult, countersResult] = await db.batch([
-      db.prepare(
-        `SELECT machine, build, kind, requests, last_fetch_at
-         FROM profile_fetches
-         ORDER BY machine ASC, build ASC, kind ASC`
-      ),
-      db.prepare(`SELECT name, requests, last_fetch_at FROM service_counters`),
-    ]);
+    const [profilesResult, countersResult, staticProfilesResult, staticCountersResult, metaResult] =
+      await db.batch([
+        db.prepare(
+          `SELECT machine, build, kind, requests, last_fetch_at
+           FROM profile_fetches
+           ORDER BY machine ASC, build ASC, kind ASC`
+        ),
+        db.prepare(`SELECT name, requests, last_fetch_at FROM service_counters`),
+        db.prepare(
+          `SELECT machine, build, kind, requests
+           FROM static_fetches
+           ORDER BY machine ASC, build ASC, kind ASC`
+        ),
+        db.prepare(`SELECT name, requests FROM static_counters`),
+        db.prepare(`SELECT key, value FROM stats_meta WHERE key IN ('static_updated_at', 'static_last_error')`),
+      ]);
     const rows = Array.isArray(profilesResult && profilesResult.results) ? profilesResult.results : [];
     const counters = Array.isArray(countersResult && countersResult.results) ? countersResult.results : [];
+    const staticRows = Array.isArray(staticProfilesResult && staticProfilesResult.results)
+      ? staticProfilesResult.results
+      : [];
+    const staticCounters = Array.isArray(staticCountersResult && staticCountersResult.results)
+      ? staticCountersResult.results
+      : [];
+    const metaRows = Array.isArray(metaResult && metaResult.results) ? metaResult.results : [];
+    const metaMap = new Map();
+    for (const r of metaRows) metaMap.set(String(r.key), String(r.value));
+    const staticUpdatedAt = metaMap.get("static_updated_at") || null;
+    const staticLastError = metaMap.get("static_last_error") || null;
 
     const counterMap = new Map();
     for (const c of counters) {
@@ -451,6 +694,10 @@ async function loadStats(env) {
         requests: Number(c.requests) || 0,
         last_fetch_at: c.last_fetch_at || null,
       });
+    }
+    const staticCounterMap = new Map();
+    for (const c of staticCounters) {
+      staticCounterMap.set(String(c.name), Number(c.requests) || 0);
     }
 
     const devices = new Map();
@@ -491,9 +738,27 @@ async function loadStats(env) {
       bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
     }
 
+    // Static-host counts merged directly into the same totals/devices/builds.
+    for (const row of staticRows) {
+      const machine = String(row.machine);
+      const build = String(row.build);
+      const kind = row.kind === "sha256" ? "sha256" : "profile";
+      const count = Number(row.requests) || 0;
+      const ts = staticUpdatedAt;
+      if (count <= 0) continue;
+      if (kind === "sha256") totals.sha256_requests += count;
+      else totals.profile_requests += count;
+      if (ts) lastFetchAt = maxIso(lastFetchAt, ts);
+      bump(devices, machine, kind, count, ts);
+      bump(builds, build, kind, count, ts);
+      bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
+    }
+
     const indexCounter = counterMap.get("index");
-    totals.index_requests = indexCounter ? indexCounter.requests : 0;
+    const staticIndex = staticCounterMap.get("index") || 0;
+    totals.index_requests = (indexCounter ? indexCounter.requests : 0) + staticIndex;
     if (indexCounter) lastFetchAt = maxIso(lastFetchAt, indexCounter.last_fetch_at);
+    if (staticIndex > 0 && staticUpdatedAt) lastFetchAt = maxIso(lastFetchAt, staticUpdatedAt);
     totals.total_requests =
       totals.profile_requests + totals.sha256_requests + totals.index_requests;
 
@@ -524,18 +789,28 @@ async function loadStats(env) {
         a.build.localeCompare(b.build)
     );
 
+    const cfg = staticStatsConfig(env);
     return {
       schema: 1,
       service: SERVICE,
       generated_at: new Date().toISOString(),
+      updated_at: staticUpdatedAt,
+      static_updated_at: staticUpdatedAt,
+      static_last_error: staticLastError,
+      sources: {
+        worker: "D1 live counters (lara-f2.pages.dev)",
+        static: `Cloudflare GraphQL httpRequestsAdaptiveGroups (${cfg.host}; lazy cumulative snapshot, refresh <= every 5 min when /stats is opened)`,
+      },
       counting: {
         profile_requests:
-          "GET/HEAD requests to /v1/profile/{machine}/{build}.json that resolved with 200 or 304 (conditional revalidations included; 400/404 excluded)",
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json that resolved with 200 or 304: Worker D1 live counters + static-host counts from Cloudflare GraphQL (lara-f2-profiles.pages.dev; verifier/worker-proxy user agents and deployment artifacts excluded)",
         sha256_requests:
-          "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304",
-        index_requests: "GET/HEAD requests to /v1/index.json that resolved with 200 or 304",
-        excluded: "/stats, /stats.json, /healthz, /, errors, OPTIONS and rejected methods",
-        note: "Worker-observed requests only. Profiles and the index are also served statically at https://lara-f2-profiles.pages.dev/v1 (no Worker invocation); fetches served by that static host are NOT counted here. Browser/CDN cache hits that never reach the worker are not counted either.",
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304 (Worker D1 + static GraphQL)",
+        index_requests:
+          "GET/HEAD requests to /v1/index.json that resolved with 200 or 304 (Worker D1 + static GraphQL)",
+        excluded:
+          "/stats, /stats.json, /healthz, /, errors, OPTIONS, rejected methods; static-host deployment PUTs/504s, verifier/worker-proxy UAs",
+        note: "Totals = worker-counted requests (D1, live) + cumulative static-host requests (Cloudflare GraphQL snapshot refreshed lazily at most every 5 min when /stats or /stats.json is opened; no cron). Static snapshot is monotonic per profile/index key (MAX(old, new)) so refreshes never double count. Browser/CDN cache hits are not counted.",
       },
       totals,
       last_fetch_at: lastFetchAt,
@@ -799,7 +1074,10 @@ function renderStatsHtml(stats) {
       </div>
     </div>
 
-    <p class="last">Last fetch: <strong>${escapeHtml(fmtTime(stats.last_fetch_at))}</strong></p>
+    <p class="last">
+      Last fetch: <strong>${escapeHtml(fmtTime(stats.last_fetch_at))}</strong> ·
+      static-host GraphQL snapshot: <strong>${escapeHtml(fmtTime(stats.static_updated_at))}</strong>${stats.static_last_error ? " (last refresh failed; serving previous snapshot)" : ""}
+    </p>
 
     <h2>Per device</h2>
     <div class="table-wrap">
@@ -838,13 +1116,13 @@ ${profileRows}
     </div>
 
     <p class="note">
-      Counts every GET/HEAD request reaching the worker for a profile endpoint that resolves
-      (200 or 304, including conditional revalidations and HEAD; 400/404 excluded). Requests to
-      <code>.json.sha256</code> and <code>/v1/index.json</code> are tracked separately.
-      <code>/stats</code>, <code>/stats.json</code>, <code>/healthz</code>, <code>/</code>, errors and
-      rejected methods are not counted. Profiles and the index are also statically hosted at
-      <code>https://lara-f2-profiles.pages.dev/v1</code> (no Worker invocation); fetches served by
-      that static host are not counted here, and neither are browser/CDN cache hits.
+      Totals combine live Worker D1 counters with cumulative static-host fetch counts from
+      Cloudflare GraphQL Analytics for <code>lara-f2-profiles.pages.dev</code> (GET/HEAD
+      profile, <code>.sha256</code> and index requests resolving 200/304; deployment artifacts
+      and verifier/worker-proxy user agents excluded). The static snapshot is refreshed lazily
+      at most once every 5 minutes when <code>/stats</code> or <code>/stats.json</code> is
+      opened (no cron); the snapshot is monotonic per key so refreshes never double count.
+      Browser/CDN cache hits are not counted.
     </p>
 
     <footer>lara-f2 · source: Ping-2o/ios-offsets-db</footer>
@@ -897,8 +1175,10 @@ async function route(request, env, url) {
     );
   }
 
-  // Statistics: never counted themselves.
+  // Statistics: never counted themselves. Lazy static-host GraphQL refresh here
+  // only (at most once per 5 min, single-flight via D1 lease).
   if (segs.length === 1 && (segs[0] === "stats" || segs[0] === "stats.json")) {
+    await maybeRefreshStaticStats(env);
     const stats = await loadStats(env);
     return segs[0] === "stats" ? statsHtmlResponse(stats, method) : statsJsonResponse(stats, method);
   }
