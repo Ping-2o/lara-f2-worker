@@ -234,14 +234,11 @@ async function loadIndex(env) {
       throw new ApiError(502, "upstream_error", `Static index returned HTTP ${res.status}`);
     }
     const bytes = new Uint8Array(await res.arrayBuffer());
-    let raw;
-    try {
-      raw = JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      throw new ApiError(502, "upstream_invalid", "Static index is not valid JSON");
-    }
-    if (raw === null || typeof raw !== "object" || !Array.isArray(raw.builds)) {
-      throw new ApiError(502, "upstream_invalid", "Static index has no builds[] array");
+    // Avoid parsing the ~1.5 MB manifest on the Free 10 ms CPU budget; the static
+    // index is produced and fully verified by the sync workflow. Lightweight check only.
+    const head = new TextDecoder().decode(bytes.subarray(0, 1024));
+    if (bytes.byteLength < 100 || !head.includes('"builds"') || !head.includes('"lara-f2"')) {
+      throw new ApiError(502, "upstream_invalid", "Static index is not a lara-f2 manifest");
     }
     const sha256 = await sha256Hex(bytes);
     const entry = { bytes, sha256, size: bytes.byteLength, fetchedAt: now };
