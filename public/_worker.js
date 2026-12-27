@@ -38,7 +38,6 @@ const INDEX_CACHE_CONTROL = "public, max-age=30, stale-while-revalidate=30";
 const DESCRIPTOR_CACHE_CONTROL = "public, max-age=300";
 const ERROR_CACHE_CONTROL = "no-store";
 const STATS_CACHE_CONTROL = "no-store";
-const STATS_WRITE_TIMEOUT_MS = 2000;
 
 const STATIC_REFRESH_MS = 300 * 1000;
 const STATIC_LOCK_LEASE_MS = 60 * 1000;
@@ -47,6 +46,8 @@ const STATIC_RETRY_BASE_MS = 60 * 1000;
 const STATIC_RETRY_MAX_MS = 300 * 1000;
 const STATIC_GROUP_LIMIT = 10000;
 const STATIC_HOST_DEFAULT = "lara-f2-profiles.pages.dev";
+const WORKER_HOST_DEFAULT = "lara-f2.pages.dev";
+const HISTORY_START_DATE_DEFAULT = "2026-12-26";
 const GRAPHQL_URL_DEFAULT = "https://api.cloudflare.com/client/v4/graphql";
 
 const STATS_SCHEMA = [
@@ -79,6 +80,11 @@ const STATS_SCHEMA = [
     value TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS static_daily (
+    day TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS fetch_daily (
     day TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -382,74 +388,6 @@ async function ensureStatsSchema(db) {
   schemaReady = true;
 }
 
-function withTimeout(promise, ms) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-// Best-effort: stats persistence must never fail or delay an API response for long.
-async function safeStatsWrite(env, work) {
-  const db = env && env.STATS_DB;
-  if (!db) return;
-  try {
-    await withTimeout(
-      (async () => {
-        await ensureStatsSchema(db);
-        await work(db);
-      })(),
-      STATS_WRITE_TIMEOUT_MS
-    );
-  } catch (err) {
-    console.error(`stats: write failed: ${err && err.message ? err.message : String(err)}`);
-  }
-}
-
-async function recordProfileFetch(env, machine, build, kind) {
-  const now = new Date().toISOString();
-  const counter = kind === "sha256" ? "profile_sha256" : "profile";
-  await safeStatsWrite(env, (db) =>
-    db.batch([
-      db
-        .prepare(
-          `INSERT INTO profile_fetches (machine, build, kind, requests, last_fetch_at)
-           VALUES (?, ?, ?, 1, ?)
-           ON CONFLICT(machine, build, kind) DO UPDATE SET
-             requests = requests + 1,
-             last_fetch_at = excluded.last_fetch_at`
-        )
-        .bind(machine, build, kind, now),
-      db
-        .prepare(
-          `INSERT INTO service_counters (name, requests, last_fetch_at)
-           VALUES (?, 1, ?)
-           ON CONFLICT(name) DO UPDATE SET
-             requests = requests + 1,
-             last_fetch_at = excluded.last_fetch_at`
-        )
-        .bind(counter, now),
-    ])
-  );
-}
-
-async function recordIndexFetch(env) {
-  const now = new Date().toISOString();
-  await safeStatsWrite(env, (db) =>
-    db
-      .prepare(
-        `INSERT INTO service_counters (name, requests, last_fetch_at)
-         VALUES ('index', 1, ?)
-         ON CONFLICT(name) DO UPDATE SET
-           requests = requests + 1,
-           last_fetch_at = excluded.last_fetch_at`
-      )
-      .bind(now)
-      .run()
-  );
-}
-
 function maxIso(a, b) {
   if (!a) return b || null;
   if (!b) return a;
@@ -463,6 +401,8 @@ function staticStatsConfig(env) {
   };
   return {
     host: pick("STATIC_HOST", STATIC_HOST_DEFAULT),
+    workerHost: pick("WORKER_HOST", WORKER_HOST_DEFAULT),
+    historyStart: pick("HISTORY_START_DATE", HISTORY_START_DATE_DEFAULT),
     account: pick("CF_ACCOUNT_ID", ""),
     token: pick("CF_API_TOKEN", ""),
     url: pick("CF_GRAPHQL_URL", GRAPHQL_URL_DEFAULT),
@@ -476,21 +416,42 @@ function staticDayString(ms) {
   return new Date(ms).toISOString().slice(0, 10);
 }
 
-function buildStaticGraphqlQuery(cfg, dateFrom, dateTo, limits) {
-  const baseFilter =
+function addDaysUtc(day, n) {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function buildUnifiedGraphqlQuery(cfg, dateFrom, dateTo, limits) {
+  const hostFilter = (host, excludeStaticSynthetic) =>
     `date_geq: ${JSON.stringify(dateFrom)}, date_leq: ${JSON.stringify(dateTo)}, ` +
-    `clientRequestHttpHost: ${JSON.stringify(cfg.host)}, ` +
-    `edgeResponseStatus_in: [200, 304], ` +
-    `userAgent_notin: ["lara-f2-sync/1.0", "lara-f2-worker/1.0 (+https://lara-f2.pages.dev)", ""]`;
+    `clientRequestHttpHost: ${JSON.stringify(host)}, ` +
+    `edgeResponseStatus_in: [200, 304]` +
+    (excludeStaticSynthetic
+      ? `, userAgent_notin: ["lara-f2-sync/1.0", "lara-f2-worker/1.0 (+https://lara-f2.pages.dev)", ""]`
+      : "");
+  const wf = hostFilter(cfg.workerHost, false);
+  const sf = hostFilter(cfg.host, true);
   const sel = `{ count dimensions { date clientRequestPath } }`;
+  const idx = (f, lim) =>
+    `httpRequestsAdaptiveGroups(limit: ${lim}, filter: {${f}, clientRequestPath: "/v1/index.json"}) ${sel}`;
+  const prof = (f, lim) =>
+    `httpRequestsAdaptiveGroups(limit: ${lim}, filter: {${f}, clientRequestPath_like: "/v1/profile/%", clientRequestPath_notlike: "%.sha256"}) ${sel}`;
+  const sha = (f, lim) =>
+    `httpRequestsAdaptiveGroups(limit: ${lim}, filter: {${f}, clientRequestPath_like: "/v1/profile/%.sha256"}) ${sel}`;
   return (
     `query { viewer { accounts(filter: {accountTag: ${JSON.stringify(cfg.account)}}) { ` +
-    `idx: httpRequestsAdaptiveGroups(limit: ${limits.idx}, filter: {${baseFilter}, clientRequestPath: "/v1/index.json"}) ${sel} ` +
-    `prof: httpRequestsAdaptiveGroups(limit: ${limits.prof}, filter: {${baseFilter}, clientRequestPath_like: "/v1/profile/%", clientRequestPath_notlike: "%.sha256"}) ${sel} ` +
-    `sha: httpRequestsAdaptiveGroups(limit: ${limits.sha}, filter: {${baseFilter}, clientRequestPath_like: "/v1/profile/%.sha256"}) ${sel} ` +
+    `widx: ${idx(wf, limits.idx)} ` +
+    `wprof: ${prof(wf, limits.prof)} ` +
+    `wsha: ${sha(wf, limits.sha)} ` +
+    `sidx: ${idx(sf, limits.idx)} ` +
+    `sprof: ${prof(sf, limits.prof)} ` +
+    `ssha: ${sha(sf, limits.sha)} ` +
     `} } }`
   );
 }
+
+const UNIFIED_ALIASES = ["widx", "wprof", "wsha", "sidx", "sprof", "ssha"];
 
 async function runStaticGraphql(cfg, query) {
   const res = await fetch(cfg.url, {
@@ -516,10 +477,13 @@ async function runStaticGraphql(cfg, query) {
   }
   const accounts = doc && doc.data && doc.data.viewer && doc.data.viewer.accounts;
   const acc = Array.isArray(accounts) && accounts[0] ? accounts[0] : null;
-  if (!acc || !Array.isArray(acc.idx) || !Array.isArray(acc.prof) || !Array.isArray(acc.sha)) {
-    throw new Error("GraphQL response missing expected aliases");
+  if (!acc) throw new Error("GraphQL response missing account");
+  const out = {};
+  for (const alias of UNIFIED_ALIASES) {
+    if (!Array.isArray(acc[alias])) throw new Error(`GraphQL response missing alias ${alias}`);
+    out[alias] = acc[alias];
   }
-  return { idx: acc.idx, prof: acc.prof, sha: acc.sha };
+  return out;
 }
 
 function addGraphqlRowsToSnapshot(data, days) {
@@ -532,18 +496,20 @@ function addGraphqlRowsToSnapshot(data, days) {
     }
     return e;
   };
-  for (const row of data.idx) {
-    const count = Number(row && row.count) || 0;
-    if (count <= 0) continue;
-    const e = dayEntry(row && row.dimensions && row.dimensions.date);
-    if (e) e.index += count;
+  for (const alias of ["widx", "sidx"]) {
+    for (const row of data[alias] || []) {
+      const count = Number(row && row.count) || 0;
+      if (count <= 0) continue;
+      const e = dayEntry(row && row.dimensions && row.dimensions.date);
+      if (e) e.index += count;
+    }
   }
   const addProfileRows = (rows, kind) => {
     const re =
       kind === "sha256"
         ? /^\/v1\/profile\/([^/]+)\/([^/]+)\.json\.sha256$/
         : /^\/v1\/profile\/([^/]+)\/([^/]+)\.json$/;
-    for (const row of rows) {
+    for (const row of rows || []) {
       const count = Number(row && row.count) || 0;
       if (count <= 0) continue;
       const dims = row && row.dimensions;
@@ -565,45 +531,53 @@ function addGraphqlRowsToSnapshot(data, days) {
       e.pairs.set(key, (e.pairs.get(key) || 0) + count);
     }
   };
-  addProfileRows(data.prof, "profile");
-  addProfileRows(data.sha, "sha256");
+  addProfileRows(data.wprof, "profile");
+  addProfileRows(data.sprof, "profile");
+  addProfileRows(data.wsha, "sha256");
+  addProfileRows(data.ssha, "sha256");
 }
 
-// Queries only yesterday + today (UTC day buckets) so Cloudflare's ~31-day
-// adaptive retention expiry can never truncate the window or freeze totals.
-async function fetchStaticGraphQL(cfg) {
+function isGraphqlTruncated(data, limits) {
+  return (
+    data.widx.length >= limits.idx ||
+    data.wprof.length >= limits.prof ||
+    data.wsha.length >= limits.sha ||
+    data.sidx.length >= limits.idx ||
+    data.sprof.length >= limits.prof ||
+    data.ssha.length >= limits.sha
+  );
+}
+
+// Queries worker + static hosts for a short date range (normally yesterday+today
+// UTC), grouped by date+path. Falls back to per-day queries if a group limit is
+// hit; fails loudly (backoff) rather than silently dropping rare profiles.
+async function fetchUnifiedGraphqlRange(cfg, dateFrom, dateTo) {
   if (!/^[A-Za-z0-9._-]+$/.test(cfg.host)) throw new Error("invalid STATIC_HOST");
+  if (!/^[A-Za-z0-9._-]+$/.test(cfg.workerHost)) throw new Error("invalid WORKER_HOST");
   if (!/^[0-9a-f]{32}$/i.test(cfg.account)) throw new Error("invalid CF_ACCOUNT_ID");
-  const now = Date.now();
-  const today = staticDayString(now);
-  const yesterday = staticDayString(now - 24 * 60 * 60 * 1000);
   const limits = { idx: 100, prof: STATIC_GROUP_LIMIT, sha: STATIC_GROUP_LIMIT };
-  let data = await runStaticGraphql(cfg, buildStaticGraphqlQuery(cfg, yesterday, today, limits));
-  let truncated =
-    data.idx.length >= limits.idx || data.prof.length >= limits.prof || data.sha.length >= limits.sha;
-  if (truncated) {
-    // Group limit hit: split the 2-day window into per-day queries; fail loudly
-    // if a single day is still truncated (never silently drop profiles).
-    const combined = { idx: [], prof: [], sha: [] };
-    for (const day of [yesterday, today]) {
-      const part = await runStaticGraphql(cfg, buildStaticGraphqlQuery(cfg, day, day, limits));
-      if (
-        part.idx.length >= limits.idx ||
-        part.prof.length >= limits.prof ||
-        part.sha.length >= limits.sha
-      ) {
+  let data = await runStaticGraphql(cfg, buildUnifiedGraphqlQuery(cfg, dateFrom, dateTo, limits));
+  if (isGraphqlTruncated(data, limits)) {
+    if (dateFrom === dateTo) {
+      throw new Error(`GraphQL group limit ${STATIC_GROUP_LIMIT} reached for ${dateFrom}`);
+    }
+    const combined = { widx: [], wprof: [], wsha: [], sidx: [], sprof: [], ssha: [] };
+    let day = dateFrom;
+    let guard = 0;
+    while (day <= dateTo && guard < 40) {
+      const part = await runStaticGraphql(cfg, buildUnifiedGraphqlQuery(cfg, day, day, limits));
+      if (isGraphqlTruncated(part, limits)) {
         throw new Error(`GraphQL group limit ${STATIC_GROUP_LIMIT} reached for ${day}`);
       }
-      combined.idx.push(...part.idx);
-      combined.prof.push(...part.prof);
-      combined.sha.push(...part.sha);
+      for (const alias of UNIFIED_ALIASES) combined[alias].push(...part[alias]);
+      day = addDaysUtc(day, 1);
+      guard++;
     }
     data = combined;
-    truncated = false;
   }
   const days = new Map();
   addGraphqlRowsToSnapshot(data, days);
-  return { days, window: [yesterday, today] };
+  return days;
 }
 
 function parseDailyPayload(text) {
@@ -641,45 +615,46 @@ function serializeDailyPayload(entry) {
   return JSON.stringify({ v: 1, index: entry.index || 0, pairs });
 }
 
-// Stores per-day compact JSON snapshots (static_daily): at most 2 day rows
-// written per refresh (only when changed), MAX(old,new) per day key; closed
-// days stay in D1 forever. One-time seeds from old cumulative tables.
+// Stores per-UTC-day compact JSON snapshots (fetch_daily) for BOTH hosts from
+// GraphQL: at most 2 day rows written per refresh (only when changed),
+// MAX(old,new) per day key; closed days stay in D1 forever.
+// On first run (fetch_daily empty) backfills days from HISTORY_START_DATE
+// (worker launch 2026-12-26) so historical totals are replaced consistently
+// from GraphQL without merging with the legacy D1 counters (no double count).
 async function refreshStaticStats(env, db, cfg) {
-  const snapshot = await fetchStaticGraphQL(cfg);
-  const dailyRes = await db.prepare(`SELECT day, payload, updated_at FROM static_daily ORDER BY day ASC`).all();
+  const now = Date.now();
+  const today = staticDayString(now);
+  const yesterday = staticDayString(now - 24 * 60 * 60 * 1000);
+  const dailyRes = await db.prepare(`SELECT day, payload, updated_at FROM fetch_daily ORDER BY day ASC`).all();
   const existingRows = dailyRes.results || [];
   const existingByDay = new Map();
   for (const r of existingRows) existingByDay.set(String(r.day), String(r.payload));
-  const nowIso = new Date().toISOString();
 
-  // One-time migration from the previous cumulative static_fetches/static_counters tables.
+  let snapshotDays;
   if (existingRows.length === 0) {
-    const oldRes = await db.batch([
-      db.prepare(`SELECT machine, build, kind, requests FROM static_fetches`),
-      db.prepare(`SELECT name, requests FROM static_counters WHERE name = 'index'`),
-      db.prepare(`SELECT value FROM stats_meta WHERE key = 'static_updated_at'`),
-    ]);
-    const oldPairs = Array.isArray(oldRes[0] && oldRes[0].results) ? oldRes[0].results : [];
-    const oldIdxRow = oldRes[1] && oldRes[1].results && oldRes[1].results[0];
-    const oldUpdated =
-      oldRes[2] && oldRes[2].results && oldRes[2].results[0] && oldRes[2].results[0].value;
-    if (oldPairs.length > 0 || (oldIdxRow && Number(oldIdxRow.requests) > 0)) {
-      const day =
-        typeof oldUpdated === "string" && /^\d{4}-\d{2}-\d{2}/.test(oldUpdated)
-          ? oldUpdated.slice(0, 10)
-          : staticDayString(Date.now());
-      const entry = { pairs: new Map(), index: oldIdxRow ? Number(oldIdxRow.requests) || 0 : 0 };
-      for (const r of oldPairs) {
-        const c = Number(r.requests) || 0;
-        if (c > 0) {
-          const kind = r.kind === "sha256" ? "sha256" : "profile";
-          entry.pairs.set(`${r.machine}\u0000${r.build}\u0000${kind}`, c);
-        }
+    const start =
+      /^\d{4}-\d{2}-\d{2}$/.test(cfg.historyStart) && cfg.historyStart <= today
+        ? cfg.historyStart
+        : yesterday;
+    snapshotDays = new Map();
+    let day = start;
+    let guard = 0;
+    while (day <= today && guard < 40) {
+      const part = await fetchUnifiedGraphqlRange(cfg, day, day);
+      for (const [d, entry] of part.entries()) {
+        const tgt = snapshotDays.get(d) || { pairs: new Map(), index: 0 };
+        for (const [k, c] of entry.pairs.entries()) tgt.pairs.set(k, (tgt.pairs.get(k) || 0) + c);
+        tgt.index += entry.index || 0;
+        snapshotDays.set(d, tgt);
       }
-      existingByDay.set(day, serializeDailyPayload(entry));
+      day = addDaysUtc(day, 1);
+      guard++;
     }
+  } else {
+    snapshotDays = await fetchUnifiedGraphqlRange(cfg, yesterday, today);
   }
 
+  const nowIso = new Date().toISOString();
   const upsertStmts = [];
   const seen = new Set();
   const considerDay = (day, payload) => {
@@ -690,14 +665,14 @@ async function refreshStaticStats(env, db, cfg) {
     upsertStmts.push(
       db
         .prepare(
-          `INSERT INTO static_daily (day, payload, updated_at) VALUES (?, ?, ?)
+          `INSERT INTO fetch_daily (day, payload, updated_at) VALUES (?, ?, ?)
            ON CONFLICT(day) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at`
         )
         .bind(day, payload, nowIso)
     );
   };
 
-  for (const [day, incoming] of snapshot.days.entries()) {
+  for (const [day, incoming] of snapshotDays.entries()) {
     const prev = existingByDay.has(day) ? parseDailyPayload(existingByDay.get(day)) : null;
     const merged = {
       pairs: new Map(prev ? prev.pairs : []),
@@ -710,10 +685,6 @@ async function refreshStaticStats(env, db, cfg) {
     const payload = serializeDailyPayload(merged);
     existingByDay.set(day, payload);
     considerDay(day, payload);
-  }
-  // Write a seeded legacy day even if it was not in the 2-day window.
-  for (const [day, payload] of existingByDay.entries()) {
-    if (!snapshot.days.has(day)) considerDay(day, payload);
   }
 
   const metaStmts = [
@@ -728,7 +699,7 @@ async function refreshStaticStats(env, db, cfg) {
     ),
   ];
   await db.batch([...upsertStmts, ...metaStmts]);
-  return { days: snapshot.days.size, upserts: upsertStmts.length };
+  return { days: snapshotDays.size, upserts: upsertStmts.length };
 }
 
 // Lazy refresh: only on /stats or /stats.json, only when snapshot is older than
@@ -817,60 +788,19 @@ async function loadStats(env) {
   }
   try {
     await ensureStatsSchema(db);
-    const [
-      profilesResult,
-      countersResult,
-      staticProfilesResult,
-      staticCountersResult,
-      staticDailyResult,
-      metaResult,
-    ] = await db.batch([
-      db.prepare(
-        `SELECT machine, build, kind, requests, last_fetch_at
-         FROM profile_fetches
-         ORDER BY machine ASC, build ASC, kind ASC`
-      ),
-      db.prepare(`SELECT name, requests, last_fetch_at FROM service_counters`),
-      db.prepare(
-        `SELECT machine, build, kind, requests
-         FROM static_fetches
-         ORDER BY machine ASC, build ASC, kind ASC`
-      ),
-      db.prepare(`SELECT name, requests FROM static_counters`),
-      db.prepare(`SELECT day, payload, updated_at FROM static_daily ORDER BY day ASC`),
+    const [dailyResult, metaResult] = await db.batch([
+      db.prepare(`SELECT day, payload, updated_at FROM fetch_daily ORDER BY day ASC`),
       db.prepare(
         `SELECT key, value FROM stats_meta WHERE key IN ('static_updated_at', 'static_last_error', 'static_next_retry_at')`
       ),
     ]);
-    const rows = Array.isArray(profilesResult && profilesResult.results) ? profilesResult.results : [];
-    const counters = Array.isArray(countersResult && countersResult.results) ? countersResult.results : [];
-    const staticRows = Array.isArray(staticProfilesResult && staticProfilesResult.results)
-      ? staticProfilesResult.results
-      : [];
-    const staticCounters = Array.isArray(staticCountersResult && staticCountersResult.results)
-      ? staticCountersResult.results
-      : [];
-    const staticDaily = Array.isArray(staticDailyResult && staticDailyResult.results)
-      ? staticDailyResult.results
-      : [];
+    const fetchDaily = Array.isArray(dailyResult && dailyResult.results) ? dailyResult.results : [];
     const metaRows = Array.isArray(metaResult && metaResult.results) ? metaResult.results : [];
     const metaMap = new Map();
     for (const r of metaRows) metaMap.set(String(r.key), String(r.value));
     const staticUpdatedAt = metaMap.get("static_updated_at") || null;
     const staticLastError = metaMap.get("static_last_error") || null;
     const staticNextRetryAt = metaMap.get("static_next_retry_at") || null;
-
-    const counterMap = new Map();
-    for (const c of counters) {
-      counterMap.set(String(c.name), {
-        requests: Number(c.requests) || 0,
-        last_fetch_at: c.last_fetch_at || null,
-      });
-    }
-    const staticCounterMap = new Map();
-    for (const c of staticCounters) {
-      staticCounterMap.set(String(c.name), Number(c.requests) || 0);
-    }
 
     const devices = new Map();
     const builds = new Map();
@@ -895,27 +825,9 @@ async function loadStats(env) {
       entry.last_fetch_at = maxIso(entry.last_fetch_at, ts);
     };
 
-    for (const row of rows) {
-      const machine = String(row.machine);
-      const build = String(row.build);
-      const kind = row.kind === "sha256" ? "sha256" : "profile";
-      const count = Number(row.requests) || 0;
-      const ts = row.last_fetch_at || null;
-      if (count <= 0) continue;
-      if (kind === "sha256") totals.sha256_requests += count;
-      else totals.profile_requests += count;
-      lastFetchAt = maxIso(lastFetchAt, ts);
-      bump(devices, machine, kind, count, ts);
-      bump(builds, build, kind, count, ts);
-      bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
-    }
-
-    // Static-host counts merged directly into the same totals/devices/builds.
-    // Prefer per-day snapshots (static_daily); fall back to legacy cumulative
-    // tables only before the first per-day refresh/migration.
-    let staticIndex = 0;
-    if (staticDaily.length > 0) {
-      for (const dayRow of staticDaily) {
+    if (fetchDaily.length > 0) {
+      // Unified per-UTC-day GraphQL snapshots for both hosts (worker + static).
+      for (const dayRow of fetchDaily) {
         const parsed = parseDailyPayload(String(dayRow.payload));
         if (!parsed) continue;
         const ts = dayRow.updated_at || staticUpdatedAt;
@@ -929,31 +841,110 @@ async function loadStats(env) {
           bump(builds, build, kind, count, ts);
           bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
         }
-        staticIndex += parsed.index || 0;
+        totals.index_requests += parsed.index || 0;
         if (parsed.index > 0 && ts) lastFetchAt = maxIso(lastFetchAt, ts);
       }
     } else {
-      for (const row of staticRows) {
+      // Legacy fallback until the first unified GraphQL refresh populates fetch_daily:
+      // old D1 live counters (worker) + static_daily/static_fetches (static).
+      const [profilesResult, countersResult, staticProfilesResult, staticCountersResult, staticDailyResult] =
+        await db.batch([
+          db.prepare(
+            `SELECT machine, build, kind, requests, last_fetch_at
+             FROM profile_fetches
+             ORDER BY machine ASC, build ASC, kind ASC`
+          ),
+          db.prepare(`SELECT name, requests, last_fetch_at FROM service_counters`),
+          db.prepare(
+            `SELECT machine, build, kind, requests
+             FROM static_fetches
+             ORDER BY machine ASC, build ASC, kind ASC`
+          ),
+          db.prepare(`SELECT name, requests FROM static_counters`),
+          db.prepare(`SELECT day, payload, updated_at FROM static_daily ORDER BY day ASC`),
+        ]);
+      const rows = Array.isArray(profilesResult && profilesResult.results) ? profilesResult.results : [];
+      const counters = Array.isArray(countersResult && countersResult.results) ? countersResult.results : [];
+      const staticRows = Array.isArray(staticProfilesResult && staticProfilesResult.results)
+        ? staticProfilesResult.results
+        : [];
+      const staticCounters = Array.isArray(staticCountersResult && staticCountersResult.results)
+        ? staticCountersResult.results
+        : [];
+      const staticDaily = Array.isArray(staticDailyResult && staticDailyResult.results)
+        ? staticDailyResult.results
+        : [];
+
+      const counterMap = new Map();
+      for (const c of counters) {
+        counterMap.set(String(c.name), {
+          requests: Number(c.requests) || 0,
+          last_fetch_at: c.last_fetch_at || null,
+        });
+      }
+      const staticCounterMap = new Map();
+      for (const c of staticCounters) {
+        staticCounterMap.set(String(c.name), Number(c.requests) || 0);
+      }
+
+      for (const row of rows) {
         const machine = String(row.machine);
         const build = String(row.build);
         const kind = row.kind === "sha256" ? "sha256" : "profile";
         const count = Number(row.requests) || 0;
-        const ts = staticUpdatedAt;
+        const ts = row.last_fetch_at || null;
         if (count <= 0) continue;
         if (kind === "sha256") totals.sha256_requests += count;
         else totals.profile_requests += count;
-        if (ts) lastFetchAt = maxIso(lastFetchAt, ts);
+        lastFetchAt = maxIso(lastFetchAt, ts);
         bump(devices, machine, kind, count, ts);
         bump(builds, build, kind, count, ts);
         bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
       }
-      staticIndex = staticCounterMap.get("index") || 0;
+
+      let staticIndex = 0;
+      if (staticDaily.length > 0) {
+        for (const dayRow of staticDaily) {
+          const parsed = parseDailyPayload(String(dayRow.payload));
+          if (!parsed) continue;
+          const ts = dayRow.updated_at || staticUpdatedAt;
+          for (const [key, count] of parsed.pairs.entries()) {
+            if (count <= 0) continue;
+            const [machine, build, kind] = key.split("\u0000");
+            if (kind === "sha256") totals.sha256_requests += count;
+            else totals.profile_requests += count;
+            if (ts) lastFetchAt = maxIso(lastFetchAt, ts);
+            bump(devices, machine, kind, count, ts);
+            bump(builds, build, kind, count, ts);
+            bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
+          }
+          staticIndex += parsed.index || 0;
+          if (parsed.index > 0 && ts) lastFetchAt = maxIso(lastFetchAt, ts);
+        }
+      } else {
+        for (const row of staticRows) {
+          const machine = String(row.machine);
+          const build = String(row.build);
+          const kind = row.kind === "sha256" ? "sha256" : "profile";
+          const count = Number(row.requests) || 0;
+          const ts = staticUpdatedAt;
+          if (count <= 0) continue;
+          if (kind === "sha256") totals.sha256_requests += count;
+          else totals.profile_requests += count;
+          if (ts) lastFetchAt = maxIso(lastFetchAt, ts);
+          bump(devices, machine, kind, count, ts);
+          bump(builds, build, kind, count, ts);
+          bump(profiles, `${machine}\u0000${build}`, kind, count, ts);
+        }
+        staticIndex = staticCounterMap.get("index") || 0;
+      }
+
+      const indexCounter = counterMap.get("index");
+      totals.index_requests = (indexCounter ? indexCounter.requests : 0) + staticIndex;
+      if (indexCounter) lastFetchAt = maxIso(lastFetchAt, indexCounter.last_fetch_at);
+      if (staticIndex > 0 && staticUpdatedAt) lastFetchAt = maxIso(lastFetchAt, staticUpdatedAt);
     }
 
-    const indexCounter = counterMap.get("index");
-    totals.index_requests = (indexCounter ? indexCounter.requests : 0) + staticIndex;
-    if (indexCounter) lastFetchAt = maxIso(lastFetchAt, indexCounter.last_fetch_at);
-    if (staticIndex > 0 && staticUpdatedAt) lastFetchAt = maxIso(lastFetchAt, staticUpdatedAt);
     totals.total_requests =
       totals.profile_requests + totals.sha256_requests + totals.index_requests;
 
@@ -993,20 +984,21 @@ async function loadStats(env) {
       static_updated_at: staticUpdatedAt,
       static_next_retry_at: staticNextRetryAt,
       static_last_error: staticLastError,
+      storage: fetchDaily.length > 0 ? "fetch_daily" : "legacy_d1_fallback",
       sources: {
-        worker: "D1 live counters (lara-f2.pages.dev)",
+        worker: `Cloudflare GraphQL httpRequestsAdaptiveGroups (${cfg.workerHost}; per-UTC-day buckets, lazy refresh <= every 5 min when /stats is opened)`,
         static: `Cloudflare GraphQL httpRequestsAdaptiveGroups (${cfg.host}; per-UTC-day buckets, lazy refresh <= every 5 min when /stats is opened)`,
       },
       counting: {
         profile_requests:
-          "GET/HEAD requests to /v1/profile/{machine}/{build}.json that resolved with 200 or 304: Worker D1 live counters + static-host counts from Cloudflare GraphQL (lara-f2-profiles.pages.dev; verifier/worker-proxy user agents and deployment artifacts excluded)",
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json that resolved with 200 or 304: worker host (lara-f2.pages.dev) + static host (lara-f2-profiles.pages.dev) via Cloudflare GraphQL; static deployment artifacts and verifier/worker-proxy UAs excluded",
         sha256_requests:
-          "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304 (Worker D1 + static GraphQL)",
+          "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304 (worker + static GraphQL)",
         index_requests:
-          "GET/HEAD requests to /v1/index.json that resolved with 200 or 304 (Worker D1 + static GraphQL)",
+          "GET/HEAD requests to /v1/index.json that resolved with 200 or 304 (worker + static GraphQL)",
         excluded:
           "/stats, /stats.json, /healthz, /, errors, OPTIONS, rejected methods; static-host deployment PUTs/504s, verifier/worker-proxy UAs",
-        note: "Totals = worker-counted requests (D1, live) + static-host requests from per-UTC-day Cloudflare GraphQL snapshots (yesterday+today queried; closed days kept in D1; MAX(old,new) per day key; lazy refresh at most every 5 min when /stats or /stats.json is opened; no cron; errors back off 60-300 s). Adaptive dataset counts may be estimated when Cloudflare samples high volume. Browser/CDN cache hits are not counted.",
+        note: "Totals = sum of per-UTC-day Cloudflare GraphQL snapshots (fetch_daily) covering BOTH lara-f2.pages.dev (worker) and lara-f2-profiles.pages.dev (static); yesterday+today queried, closed days kept in D1, MAX(old,new) per day key; lazy refresh at most every 5 min when /stats or /stats.json is opened (no cron; errors back off 60-300 s). No per-request D1 writes. Adaptive dataset counts may be estimated when Cloudflare samples high volume. Browser/CDN cache hits are not counted.",
       },
       totals,
       last_fetch_at: lastFetchAt,
@@ -1312,12 +1304,13 @@ ${profileRows}
     </div>
 
     <p class="note">
-      Totals combine live Worker D1 counters with cumulative static-host fetch counts from
-      Cloudflare GraphQL Analytics for <code>lara-f2-profiles.pages.dev</code> (GET/HEAD
-      profile, <code>.sha256</code> and index requests resolving 200/304; deployment artifacts
-      and verifier/worker-proxy user agents excluded). The static snapshot is refreshed lazily
-      at most once every 5 minutes when <code>/stats</code> or <code>/stats.json</code> is
-      opened (no cron); the snapshot is monotonic per key so refreshes never double count.
+      Totals combine per-UTC-day fetch counts from Cloudflare GraphQL Analytics for BOTH
+      <code>lara-f2.pages.dev</code> (worker) and <code>lara-f2-profiles.pages.dev</code>
+      (static): profile, <code>.sha256</code> and index requests resolving 200/304; static
+      deployment artifacts and verifier/worker-proxy user agents excluded. Snapshots are
+      refreshed lazily at most once every 5 minutes when <code>/stats</code> or
+      <code>/stats.json</code> is opened (no cron; no per-request D1 writes); closed days are
+      kept in D1 and merged with MAX per day key so refreshes never double count.
       Browser/CDN cache hits are not counted.
     </p>
 
@@ -1397,9 +1390,7 @@ async function route(request, env, url) {
         "x-lara-stale": idx.stale ? "1" : undefined,
       },
     });
-    if (res.status === 200 || res.status === 304) {
-      await recordIndexFetch(env);
-    }
+    // Stats are collected lazily via Cloudflare GraphQL on /stats; no D1 write here.
     return res;
   }
 
@@ -1426,7 +1417,6 @@ async function route(request, env, url) {
       "x-profile-build": p.build,
       "x-lara-stale": p.stale ? "1" : undefined,
     };
-    const kind = m[2] ? "sha256" : "profile";
     let res;
     if (m[2]) {
       const id = `${machine.toLowerCase()}-${build.toLowerCase()}`;
@@ -1450,11 +1440,7 @@ async function route(request, env, url) {
         extraHeaders: extra,
       });
     }
-    // Count every successful profile/checksum request reaching the worker (200 or 304,
-    // GET or HEAD) under the canonical machine/build casing.
-    if (res.status === 200 || res.status === 304) {
-      await recordProfileFetch(env, p.machine, p.build, kind);
-    }
+    // Stats are collected lazily via Cloudflare GraphQL on /stats; no D1 write here.
     return res;
   }
 

@@ -44,3 +44,12 @@ CREATE TABLE IF NOT EXISTS static_daily (
   payload TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+
+-- Combined per-UTC-day snapshots for BOTH hosts (worker lara-f2.pages.dev +
+-- static lara-f2-profiles.pages.dev) from Cloudflare GraphQL; read by /stats.
+-- Same compact JSON payload shape as static_daily; closed days kept forever.
+CREATE TABLE IF NOT EXISTS fetch_daily (
+  day TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

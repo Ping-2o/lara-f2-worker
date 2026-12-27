@@ -96,25 +96,20 @@ is the same schema if you prefer to apply it manually:
 npx wrangler d1 execute lara-f2-stats --remote --file schema.sql
 ```
 
-Counting policy:
+Counting policy (D1-write-free hot path):
 
-- Every `GET`/`HEAD` request reaching the worker for
-  `/v1/profile/{machine}/{build}.json` that resolves with `200` **or `304`**
-  (conditional `If-None-Match` revalidations and `HEAD` included) increments the
-  canonical machine/build counter under the profile's own casing, so
-  lowercase/URL-encoded requests aggregate correctly. `400`/`404` are not counted.
-- `/v1/profile/{machine}/{build}.json.sha256` is counted separately as
-  `sha256_requests`; `/v1/index.json` is counted separately as `index_requests`.
+- **No D1 writes on profile/index requests.** Profile/index/HEAD/304/sha256
+  requests do not touch D1; counts come from Cloudflare GraphQL Analytics
+  (`httpRequestsAdaptiveGroups`, account scope) for **both** hosts:
+  `lara-f2.pages.dev` (worker) and `lara-f2-profiles.pages.dev` (static).
+- Counted: profile, `.sha256` and `/v1/index.json` requests resolving `200` or
+  `304` (conditional revalidations and HEAD included). Static-host deployment
+  artifacts (PUT/504) and synthetic `lara-f2-sync/1.0`,
+  `lara-f2-worker/1.0 (+https://lara-f2.pages.dev)` (explicit UA set by the
+  Worker index proxy) and empty user agents are excluded.
 - `/stats`, `/stats.json`, `/healthz`, `/`, errors, `OPTIONS` and rejected methods
-  are never counted. Internal profile loads performed by `/v1/index.json` are not
-  counted as profile fetches.
-- `total_requests = profile_requests + sha256_requests + index_requests`.
-- Counts are worker-observed requests (not unique visitors). Requests served from
-  a browser or CDN cache without reaching the worker are not visible.
-- Static-host fetches (`lara-f2-profiles.pages.dev`) are merged into the same
-  totals/devices/builds shown on `/stats` and `/stats.json` via Cloudflare
-  GraphQL Analytics (`httpRequestsAdaptiveGroups`, account scope, host filter).
-  The refresh is **lazy**: only when `/stats` or `/stats.json` is opened and
+  are never counted. `total_requests = profile_requests + sha256_requests + index_requests`.
+- The refresh is **lazy**: only when `/stats` or `/stats.json` is opened and
   `now - static_updated_at > 300 s` and `now >= static_next_retry_at` (no
   cron/scheduled trigger). A D1 lease row (`stats_meta.static_refresh_lock`) with
   an atomic conditional upsert ensures one request refreshes while concurrent
@@ -122,23 +117,23 @@ Counting policy:
   `AbortSignal.timeout` and errors/timeouts back off 60→120→240→300 s
   (`static_next_retry_at`/`static_error_count`), releasing the lock and serving
   existing D1 stats unchanged (HTTP 200).
-  The GraphQL query counts profile/index/`.sha256` responses resolving `200`/`304`
-  and excludes deployment uploads/504s plus synthetic `lara-f2-sync/1.0`,
-  `lara-f2-worker/1.0 (+https://lara-f2.pages.dev)` (explicit UA set by the
-  Worker index proxy) and empty user agents. It queries only **yesterday + today
-  UTC** (day buckets), split across `idx`/`prof`/`sha` aliases with `limit 10000`
-  and per-day fallback if a group limit is hit. Per-day compact JSON snapshots
-  live in `static_daily` (closed days kept forever; `MAX(old, new)` per day key;
-  at most 2 day-row writes per refresh, only when changed) and are summed at read
-  time: `totals = worker D1 live counters + Σ static_daily days`. Adaptive
-  sampling caveat: Cloudflare may estimate counts at high volume; low-volume
-  per-path counts are not sampled.
+- Per-UTC-day compact JSON snapshots for both hosts live in **`fetch_daily`**
+  (closed days kept forever; `MAX(old, new)` per day key; at most 2 day-row
+  writes per refresh, only when changed; lazy refresh max 288/day → ~1.5k rows
+  written/day worst case). Query window is yesterday+today UTC; on first run it
+  backfills from `HISTORY_START_DATE=2026-12-26` (worker launch) so historical
+  totals come from GraphQL without double counting the legacy D1 counters.
+  `totals = Σ fetch_daily days`. Until the first unified refresh succeeds,
+  `/stats` falls back to the frozen legacy tables (`profile_fetches`,
+  `service_counters`, `static_daily`/`static_fetches`/`static_counters`), which
+  are no longer written. Adaptive sampling caveat: Cloudflare may estimate counts
+  at high volume; low-volume per-path counts are not sampled.
 - Runtime config: Pages secret `CF_API_TOKEN` (Cloudflare API token with
   Account → Account Analytics: Read; set with
   `wrangler pages secret put CF_API_TOKEN --project-name lara-f2`) plus
-  `CF_ACCOUNT_ID` and `STATIC_HOST` vars in `wrangler.toml`.
-- Stats writes are best-effort with a 2 s timeout and never fail an API request;
-  if `STATS_DB` is unbound, the API still works and `/stats*` returns `503`.
+  `CF_ACCOUNT_ID`, `STATIC_HOST`, `WORKER_HOST`, `HISTORY_START_DATE` vars in
+  `wrangler.toml`.
+- If `STATS_DB` is unbound the API still works; `/stats*` returns `503`.
 
 `/stats` and `/stats.json` are served with `Cache-Control: no-store` and CORS `*`.
 

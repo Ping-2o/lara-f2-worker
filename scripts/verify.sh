@@ -134,7 +134,7 @@ check "OPTIONS preflight -> 204" "$c" "204"
 check "preflight CORS origin" "$(hdr access-control-allow-origin)" "*"
 check "preflight allow-methods" "$(hdr access-control-allow-methods)" "GET, HEAD, OPTIONS"
 
-# --- stats endpoints + counting semantics
+# --- stats endpoints (GraphQL-backed, no per-request D1 writes)
 stat_num(){ # stat_num <json file> <dotted field>
   python3 - "$1" "$2" <<'PY'
 import json, sys
@@ -144,9 +144,6 @@ for k in sys.argv[2].split("."):
 print(d)
 PY
 }
-ge(){ # ge <desc> <actual> <min>
-  if [ "$2" -ge "$3" ] 2>/dev/null; then ok "$1 ($2)"; else bad "$1: got [$2] want >= [$3]"; fi
-}
 eq(){ check "$1" "$2" "$3"; }
 
 c="$(code GET "$BASE/stats.json")"
@@ -155,19 +152,24 @@ check "stats.json content-type" "$(hdr content-type | tr 'A-Z' 'a-z')" "applicat
 check "stats.json CORS" "$(hdr access-control-allow-origin)" "*"
 check "stats.json no-store" "$(hdr cache-control)" "no-store"
 cp "$TMP/body" "$TMP/s0.json"
+python3 - "$TMP/s0.json" <<'PY' && ok "stats.json has totals + sources + storage" || bad "stats.json missing fields"
+import json, sys
+d = json.load(open(sys.argv[1]))
+t = d.get("totals") or {}
+sys.exit(0 if all(isinstance(t.get(k), int) for k in ("profile_requests","sha256_requests","index_requests","total_requests")) and isinstance(d.get("sources"), dict) and d.get("storage") in ("fetch_daily","legacy_d1_fallback") else 1)
+PY
 P0="$(stat_num "$TMP/s0.json" totals.profile_requests)"
 S0="$(stat_num "$TMP/s0.json" totals.sha256_requests)"
 I0="$(stat_num "$TMP/s0.json" totals.index_requests)"
 T0="$(stat_num "$TMP/s0.json" totals.total_requests)"
+eq "stats total == profile+sha256+index" "$T0" "$((P0 + S0 + I0))"
 
-# one profile fetch increments profile_requests and total_requests
+# profile fetch is counted lazily via GraphQL, NOT written to D1 per request
 c="$(code GET "$BASE/v1/profile/$MACHINE/$BUILD.json")"
 check "stats probe profile 200" "$c" "200"
 code GET "$BASE/stats.json" >/dev/null; cp "$TMP/body" "$TMP/s1.json"
 P1="$(stat_num "$TMP/s1.json" totals.profile_requests)"
-T1="$(stat_num "$TMP/s1.json" totals.total_requests)"
-ge "profile fetch counted (+profile)" "$P1" "$((P0 + 1))"
-ge "profile fetch counted (+total)" "$T1" "$((T0 + 1))"
+eq "profile fetch leaves stats snapshot unchanged (lazy)" "$P1" "$P0"
 
 # healthz, /stats and /stats.json themselves must not change counters
 code GET "$BASE/healthz" >/dev/null
@@ -175,24 +177,23 @@ code GET "$BASE/stats" >/dev/null
 code GET "$BASE/stats.json" >/dev/null
 cp "$TMP/body" "$TMP/s2.json"
 eq "healthz/stats not counted (profile)" "$(stat_num "$TMP/s2.json" totals.profile_requests)" "$P1"
-eq "healthz/stats not counted (total)" "$(stat_num "$TMP/s2.json" totals.total_requests)" "$T1"
+eq "healthz/stats not counted (total)" "$(stat_num "$TMP/s2.json" totals.total_requests)" "$(stat_num "$TMP/s1.json" totals.total_requests)"
 
-# conditional 304 still counts as a profile fetch
+# 304 / .sha256 / index do not write D1 per request either
 c="$(code GET "$BASE/v1/profile/$MACHINE/$BUILD.json" -H "If-None-Match: \"$BODY_SHA\"")"
 check "stats probe 304" "$c" "304"
 code GET "$BASE/stats.json" >/dev/null; cp "$TMP/body" "$TMP/s3.json"
-P3="$(stat_num "$TMP/s3.json" totals.profile_requests)"
-ge "304 counted as profile fetch" "$P3" "$((P1 + 1))"
+eq "304 leaves stats snapshot unchanged (lazy)" "$(stat_num "$TMP/s3.json" totals.profile_requests)" "$P1"
 
-# .sha256 increments sha256_requests; index increments index_requests
 c="$(code GET "$BASE/v1/profile/$MACHINE/$BUILD.json.sha256")"
 check "stats probe .sha256 200" "$c" "200"
 code GET "$BASE/stats.json" >/dev/null; cp "$TMP/body" "$TMP/s4.json"
-ge ".sha256 fetch counted" "$(stat_num "$TMP/s4.json" totals.sha256_requests)" "$((S0 + 1))"
+eq ".sha256 leaves stats snapshot unchanged (lazy)" "$(stat_num "$TMP/s4.json" totals.sha256_requests)" "$S0"
+
 c="$(code GET "$BASE/v1/index.json")"
 check "stats probe index 200" "$c" "200"
 code GET "$BASE/stats.json" >/dev/null; cp "$TMP/body" "$TMP/s5.json"
-ge "index fetch counted" "$(stat_num "$TMP/s5.json" totals.index_requests)" "$((I0 + 1))"
+eq "index leaves stats snapshot unchanged (lazy)" "$(stat_num "$TMP/s5.json" totals.index_requests)" "$I0"
 
 # HTML stats page
 c="$(code GET "$BASE/stats")"
@@ -200,8 +201,7 @@ check "GET /stats" "$c" "200"
 check "stats HTML content-type" "$(hdr content-type | tr 'A-Z' 'a-z')" "text/html; charset=utf-8"
 check "stats HTML no-store" "$(hdr cache-control)" "no-store"
 check "stats HTML CORS" "$(hdr access-control-allow-origin)" "*"
-grep -q "Monocraft" "$TMP/body" && ok "stats HTML uses Monocraft" || bad "stats HTML missing Monocraft"
-grep -q "lara-f2 fetch stats" "$TMP/body" && ok "stats HTML has title" || bad "stats HTML missing title"
+if grep -q "Monocraft" "$TMP/body" && grep -q "lara-f2 fetch stats" "$TMP/body"; then ok "stats HTML uses Monocraft + title"; else bad "stats HTML missing Monocraft/title"; fi
 
 echo "== PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
