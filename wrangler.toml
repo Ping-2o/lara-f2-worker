@@ -5,6 +5,8 @@ pages_build_output_dir = "public"
 # Upstream branch of Ping-2o/ios-offsets-db served by the worker.
 [vars]
 OFFSETS_BRANCH = "main"
+# Static Pages project (no _worker.js/Functions) serving /v1/index.json + profiles.
+STATIC_PROFILES_BASE = "https://lara-f2-profiles.pages.dev/v1"
 
 # Persistent fetch counters for /stats and /stats.json (D1).
 [[d1_databases]]

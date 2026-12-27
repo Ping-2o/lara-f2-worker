@@ -59,8 +59,6 @@ const STATS_SCHEMA = [
 const MACHINE_RE = /^[A-Za-z][A-Za-z0-9]*(?:,[0-9]+)?$/;
 const BUILD_RE = /^[0-9][0-9A-Za-z]{1,15}$/;
 const PROFILE_FILE_RE = /^([0-9][0-9A-Za-z]{1,15})\.json(\.sha256)?$/;
-const INDEX_DEVICE_RE = /^[A-Za-z][A-Za-z0-9]*(?:,[0-9]+)?$/;
-const INDEX_BUILD_RE = /^[0-9][0-9A-Za-z]{1,15}$/;
 
 const CORS_HEADERS = {
   "access-control-allow-origin": "*",
@@ -89,6 +87,16 @@ function branchOf(env) {
 
 function upstreamProfilesBase(env) {
   return `https://raw.githubusercontent.com/${REPO}/${branchOf(env)}/profiles`;
+}
+
+const DEFAULT_STATIC_PROFILES_BASE = "https://lara-f2-profiles.pages.dev/v1";
+
+function staticProfilesBase(env) {
+  const b =
+    env && typeof env.STATIC_PROFILES_BASE === "string"
+      ? env.STATIC_PROFILES_BASE.trim().replace(/\/+$/, "")
+      : "";
+  return b || DEFAULT_STATIC_PROFILES_BASE;
 }
 
 function baseHeaders() {
@@ -210,94 +218,31 @@ async function loadProfile(env, machine, build, opts = {}) {
   }
 }
 
-// Builds /v1/index.json from the upstream manifest, enriching each build with the
-// sha256/size of the profile bytes this worker actually serves.
+// Serves the prebuilt enriched index from the static profiles host (lara-f2-profiles).
+// Rebuilding it here from 1507 upstream profiles per cache miss exceeded the Workers
+// Free CPU limit and 50-subrequest cap (503 exceededCpu on ~35% of index requests).
 async function loadIndex(env) {
   const cacheKey = "index";
   const now = Date.now();
   const cached = MEM.get(cacheKey);
   if (cached && now - cached.fetchedAt < INDEX_FRESH_MS) return cached;
 
-  const upstreamUrl = `${upstreamProfilesBase(env)}/index.json`;
+  const staticUrl = `${staticProfilesBase(env)}/index.json`;
   try {
-    const res = await fetchUpstream(upstreamUrl);
+    const res = await fetchUpstream(staticUrl);
     if (!res.ok) {
-      throw new ApiError(502, "upstream_error", `Upstream index returned HTTP ${res.status}`);
+      throw new ApiError(502, "upstream_error", `Static index returned HTTP ${res.status}`);
     }
+    const bytes = new Uint8Array(await res.arrayBuffer());
     let raw;
     try {
-      raw = await res.json();
+      raw = JSON.parse(new TextDecoder().decode(bytes));
     } catch {
-      throw new ApiError(502, "upstream_invalid", "Upstream index is not valid JSON");
+      throw new ApiError(502, "upstream_invalid", "Static index is not valid JSON");
     }
     if (raw === null || typeof raw !== "object" || !Array.isArray(raw.builds)) {
-      throw new ApiError(502, "upstream_invalid", "Upstream index has no builds[] array");
+      throw new ApiError(502, "upstream_invalid", "Static index has no builds[] array");
     }
-
-    const builds = await Promise.all(
-      raw.builds.map(async (b) => {
-        const device = b && typeof b === "object" ? String(b.device || b.machine || "") : "";
-        const build = b && typeof b === "object" ? String(b.build || "") : "";
-        const entry = {
-          id: device && build ? `${device.toLowerCase()}-${build.toLowerCase()}` : null,
-          machine: device || null,
-          device: device || null,
-          build: build || null,
-          version: b && b.version !== undefined ? b.version : null,
-          kernel_sha256: b && b.kernel_sha256 !== undefined ? b.kernel_sha256 : null,
-          completeness: b && b.lara_completeness !== undefined ? b.lara_completeness : null,
-          offset_count: b && b.offset_count !== undefined ? b.offset_count : null,
-          lara_profile: b && b.lara_profile !== undefined ? b.lara_profile : null,
-          available: false,
-          path: null,
-          sha256: null,
-          size: null,
-        };
-        if (!INDEX_DEVICE_RE.test(device) || !INDEX_BUILD_RE.test(build) || !b.lara_profile) {
-          entry.error = "invalid_index_entry";
-          return entry;
-        }
-        const path = `/v1/profile/${device}/${build}.json`;
-        entry.path = path;
-        try {
-          // force: true keeps index sha256 == the bytes the profile endpoint serves.
-          const p = await loadProfile(env, device, build, { force: true, allowStale: true });
-          entry.available = true;
-          entry.sha256 = p.sha256;
-          entry.size = p.size;
-        } catch (err) {
-          entry.error = err instanceof ApiError ? err.code : "unavailable";
-        }
-        return entry;
-      })
-    );
-
-    const doc = {
-      schema: 1,
-      service: SERVICE,
-      read_only: true,
-      source: {
-        repo: REPO,
-        branch: branchOf(env),
-        index_url: upstreamUrl,
-        generated_at: raw.generated_at !== undefined ? raw.generated_at : null,
-      },
-      generated_at: raw.generated_at !== undefined ? raw.generated_at : null,
-      builds,
-      lara_dispatch_entries: Array.isArray(raw.lara_dispatch_entries) ? raw.lara_dispatch_entries : [],
-      profiles: builds
-        .filter((e) => e.available)
-        .map((e) => ({
-          machine: e.machine,
-          build: e.build,
-          version: e.version,
-          id: e.id,
-          path: e.path,
-          sha256: e.sha256,
-          size: e.size,
-        })),
-    };
-    const bytes = new TextEncoder().encode(JSON.stringify(doc, null, 2) + "\n");
     const sha256 = await sha256Hex(bytes);
     const entry = { bytes, sha256, size: bytes.byteLength, fetchedAt: now };
     MEM.set(cacheKey, entry);
@@ -306,7 +251,7 @@ async function loadIndex(env) {
     const apiErr =
       err instanceof ApiError
         ? err
-        : new ApiError(502, "upstream_error", `Upstream index failed: ${err && err.message ? err.message : String(err)}`);
+        : new ApiError(502, "upstream_error", `Static index failed: ${err && err.message ? err.message : String(err)}`);
     if (cached && now - cached.fetchedAt < INDEX_STALE_MS) {
       return { ...cached, stale: true };
     }
@@ -361,17 +306,20 @@ function jsonDocument(obj, status, cacheControl, method) {
   return new Response(method === "HEAD" ? null : body, { status, headers });
 }
 
-function descriptor() {
+function descriptor(env) {
+  const staticBase = staticProfilesBase(env);
   return {
     service: SERVICE,
     description:
-      "Read-only edge for signed lara offset profiles generated by Ping-2o/ios-offsets-db (envelope served verbatim; sha256 pinned).",
+      "Read-only edge for signed lara offset profiles generated by Ping-2o/ios-offsets-db (envelope served verbatim; sha256 pinned). Profiles and index are also statically hosted at lara-f2-profiles.pages.dev (no Worker invocations).",
     read_only: true,
     cors: "*",
+    static_base: staticBase,
     source: {
       repo: REPO,
       index_url: `https://raw.githubusercontent.com/${REPO}/${DEFAULT_BRANCH}/profiles/index.json`,
       profiles_dir: `https://raw.githubusercontent.com/${REPO}/${DEFAULT_BRANCH}/profiles/lara/`,
+      static_base: staticBase,
     },
     endpoints: {
       index: "/v1/index.json",
@@ -380,6 +328,9 @@ function descriptor() {
       health: "/healthz",
       stats: "/stats",
       stats_json: "/stats.json",
+      static_index: `${staticBase}/index.json`,
+      static_profile: `${staticBase}/profile/{machine}/{build}.json`,
+      static_profile_sha256: `${staticBase}/profile/{machine}/{build}.json.sha256`,
     },
     example: "/v1/profile/iPhone17,5/24A435.json",
     integrity: {
@@ -587,7 +538,7 @@ async function loadStats(env) {
           "GET/HEAD requests to /v1/profile/{machine}/{build}.json.sha256 that resolved with 200 or 304",
         index_requests: "GET/HEAD requests to /v1/index.json that resolved with 200 or 304",
         excluded: "/stats, /stats.json, /healthz, /, errors, OPTIONS and rejected methods",
-        note: "Worker-observed requests only; browser/CDN cache hits that never reach the worker are not counted. Internal profile loads by /v1/index.json are not counted as profile fetches.",
+        note: "Worker-observed requests only. Profiles and the index are also served statically at https://lara-f2-profiles.pages.dev/v1 (no Worker invocation); fetches served by that static host are NOT counted here. Browser/CDN cache hits that never reach the worker are not counted either.",
       },
       totals,
       last_fetch_at: lastFetchAt,
@@ -894,8 +845,9 @@ ${profileRows}
       (200 or 304, including conditional revalidations and HEAD; 400/404 excluded). Requests to
       <code>.json.sha256</code> and <code>/v1/index.json</code> are tracked separately.
       <code>/stats</code>, <code>/stats.json</code>, <code>/healthz</code>, <code>/</code>, errors and
-      rejected methods are not counted. Requests served from a browser or CDN cache without
-      reaching the worker are not visible here.
+      rejected methods are not counted. Profiles and the index are also statically hosted at
+      <code>https://lara-f2-profiles.pages.dev/v1</code> (no Worker invocation); fetches served by
+      that static host are not counted here, and neither are browser/CDN cache hits.
     </p>
 
     <footer>lara-f2 · source: Ping-2o/ios-offsets-db</footer>
@@ -935,7 +887,7 @@ async function route(request, env, url) {
 
   // Root: service descriptor.
   if (segs.length === 0) {
-    return jsonDocument(descriptor(), 200, DESCRIPTOR_CACHE_CONTROL, method);
+    return jsonDocument(descriptor(env), 200, DESCRIPTOR_CACHE_CONTROL, method);
   }
 
   // Liveness: no upstream dependency.

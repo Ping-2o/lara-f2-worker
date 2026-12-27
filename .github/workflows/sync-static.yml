@@ -1,0 +1,61 @@
+name: Sync static profiles
+
+# Rebuilds the static lara profile site from Ping-2o/ios-offsets-db profiles/
+# and deploys it to the static Pages project lara-f2-profiles (no _worker.js).
+#
+# Required repo secrets for deploy: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID
+# (token needs Cloudflare Pages: Edit). If they are absent the build still runs
+# and deploy is skipped with a warning.
+#
+# Optional: trigger immediately after ios-offsets-db publishes profiles via
+# repository_dispatch { event_type: "profiles-updated" }.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 * * * *"
+  repository_dispatch:
+    types: [profiles-updated]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-static-profiles
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build static site from ios-offsets-db profiles
+        run: python3 scripts/sync_static.py --out dist-static
+
+      - name: Check Cloudflare credentials
+        id: cf
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID not set; built dist-static but skipped deploy"
+          fi
+
+      - name: Deploy static site to Pages (lara-f2-profiles)
+        if: steps.cf.outputs.ready == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          cp -R dist-static "$RUNNER_TEMP/dist-static"
+          cd "$RUNNER_TEMP/dist-static"
+          npx --yes wrangler@4.177.0 pages deploy . --project-name lara-f2-profiles --branch main --commit-dirty=true
