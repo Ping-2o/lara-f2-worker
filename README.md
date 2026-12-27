@@ -115,22 +115,28 @@ Counting policy:
   totals/devices/builds shown on `/stats` and `/stats.json` via Cloudflare
   GraphQL Analytics (`httpRequestsAdaptiveGroups`, account scope, host filter).
   The refresh is **lazy**: only when `/stats` or `/stats.json` is opened and
-  `now - static_updated_at > 300 s` (no cron/scheduled trigger). A D1 lease row
-  (`stats_meta.static_refresh_lock`) with an atomic conditional upsert ensures
-  one request refreshes while concurrent requests serve the current snapshot.
-  The GraphQL query counts GET/HEAD profile/index/`.sha256` responses resolving
-  `200`/`304`, and excludes deployment uploads/504s plus synthetic
-  `lara-f2-sync/1.0`, `lara-f2-worker/1.0 (+https://lara-f2.pages.dev)` and empty
-  user agents. The cumulative snapshot is stored in `static_fetches` /
-  `static_counters` with `MAX(old, new)` per key (monotonic, so repeated
-  refreshes never double count) and merged into overall stats at read time:
-  `totals = worker D1 live counters + static GraphQL snapshot`. On GraphQL
-  failure/missing token/timeout the lock is released, `static_last_error` is
-  recorded, and existing D1 stats are served unchanged (HTTP 200).
+  `now - static_updated_at > 300 s` and `now >= static_next_retry_at` (no
+  cron/scheduled trigger). A D1 lease row (`stats_meta.static_refresh_lock`) with
+  an atomic conditional upsert ensures one request refreshes while concurrent
+  requests serve the current snapshot; the GraphQL fetch has a 4 s
+  `AbortSignal.timeout` and errors/timeouts back off 60→120→240→300 s
+  (`static_next_retry_at`/`static_error_count`), releasing the lock and serving
+  existing D1 stats unchanged (HTTP 200).
+  The GraphQL query counts profile/index/`.sha256` responses resolving `200`/`304`
+  and excludes deployment uploads/504s plus synthetic `lara-f2-sync/1.0`,
+  `lara-f2-worker/1.0 (+https://lara-f2.pages.dev)` (explicit UA set by the
+  Worker index proxy) and empty user agents. It queries only **yesterday + today
+  UTC** (day buckets), split across `idx`/`prof`/`sha` aliases with `limit 10000`
+  and per-day fallback if a group limit is hit. Per-day compact JSON snapshots
+  live in `static_daily` (closed days kept forever; `MAX(old, new)` per day key;
+  at most 2 day-row writes per refresh, only when changed) and are summed at read
+  time: `totals = worker D1 live counters + Σ static_daily days`. Adaptive
+  sampling caveat: Cloudflare may estimate counts at high volume; low-volume
+  per-path counts are not sampled.
 - Runtime config: Pages secret `CF_API_TOKEN` (Cloudflare API token with
   Account → Account Analytics: Read; set with
   `wrangler pages secret put CF_API_TOKEN --project-name lara-f2`) plus
-  `CF_ACCOUNT_ID`, `STATIC_HOST`, `STATIC_START_DATE` vars in `wrangler.toml`.
+  `CF_ACCOUNT_ID` and `STATIC_HOST` vars in `wrangler.toml`.
 - Stats writes are best-effort with a 2 s timeout and never fail an API request;
   if `STATS_DB` is unbound, the API still works and `/stats*` returns `503`.
 

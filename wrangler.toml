@@ -10,7 +10,6 @@ STATIC_PROFILES_BASE = "https://lara-f2-profiles.pages.dev/v1"
 # Static-host analytics merged into /stats lazily via Cloudflare GraphQL.
 CF_ACCOUNT_ID = "1a225bcded80e311233d964449a219f6"
 STATIC_HOST = "lara-f2-profiles.pages.dev"
-STATIC_START_DATE = "2026-12-27"
 # CF_API_TOKEN is a Pages secret (Account Analytics: Read); not stored in this file.
 
 # Persistent fetch counters for /stats and /stats.json (D1).

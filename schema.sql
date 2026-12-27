@@ -36,3 +36,11 @@ CREATE TABLE IF NOT EXISTS stats_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Per-UTC-day compact static-host snapshots: {"v":1,"index":N,"pairs":[[machine,build,kind,count],...]}.
+-- Closed days are kept forever; only yesterday/today are refreshed, at most 2 rows written per refresh.
+CREATE TABLE IF NOT EXISTS static_daily (
+  day TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
