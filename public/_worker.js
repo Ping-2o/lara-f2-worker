@@ -394,18 +394,15 @@ function descriptor() {
 // Fetch statistics (D1 binding STATS_DB)
 // ---------------------------------------------------------------------------
 
-let schemaPromise = null;
+// Per-isolate "schema applied" flag only. Never cache a promise across requests:
+// Workers rejects awaiting a promise created by a previous request
+// (handle_cross_request_promise_resolution), which would poison the isolate.
+let schemaReady = false;
 
-function ensureStatsSchema(db) {
-  if (!schemaPromise) {
-    schemaPromise = db
-      .batch(STATS_SCHEMA.map((sql) => db.prepare(sql)))
-      .catch((err) => {
-        schemaPromise = null;
-        throw err;
-      });
-  }
-  return schemaPromise;
+async function ensureStatsSchema(db) {
+  if (schemaReady) return;
+  await db.batch(STATS_SCHEMA.map((sql) => db.prepare(sql)));
+  schemaReady = true;
 }
 
 function withTimeout(promise, ms) {
@@ -600,6 +597,7 @@ async function loadStats(env) {
     };
   } catch (err) {
     if (err instanceof ApiError) throw err;
+    console.error(`stats: query failed: ${err && err.message ? err.message : String(err)}`);
     throw new ApiError(
       503,
       "stats_unavailable",
